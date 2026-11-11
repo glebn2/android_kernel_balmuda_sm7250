@@ -1,0 +1,12 @@
+/dts-v1/;
+
+#include "../vendor/qcom/lito-v2.dtsi"
+
+/ {
+	model = "Qualcomm Technologies, Inc. Lito v2 SoC";
+	compatible = "qcom,lito";
+	qcom,board-id = <0 0>;
+};
+
+/* Stock Kyocera overlays reference the reserved-memory node by label */
+reserved_memory: &{/reserved-memory} {};
