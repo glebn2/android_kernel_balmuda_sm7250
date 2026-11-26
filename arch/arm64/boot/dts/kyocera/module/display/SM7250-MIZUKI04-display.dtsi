@@ -197,14 +197,14 @@
 &pm8150l_lcdb {
 	qcom,pwrdn-delay-ms = <4>;
 	status = "ok";
-	lcdb_ldo_vreg: ldo {
+	ldo {
 		qcom,ldo-voltage-mv = <5600>;
 		/*
 		qcom,ldo-pd = <1>;
 		qcom,ldo-pd-strength = <1>;
 		*/
 	};
-	lcdb_ncp_vreg: ncp {
+	ncp {
 		qcom,ncp-voltage-mv = <5600>;
 		/*
 		qcom,ncp-pd = <1>;

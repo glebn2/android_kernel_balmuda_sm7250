@@ -98,7 +98,7 @@
 &pm8150_gpios {
 	sensor_sleep_clk {
 		status = "ok";
-		sensor_sleep_clk_active: sensor_sleep_clk_active {
+		sensor_sleep_clk_active {
 			pins = "gpio3";
  			function = "func1";
  			bias-disable;
@@ -106,7 +106,7 @@
  			output-enable;
  			qcom,drive-strength = <1>;
 		};
-		sensor_sleep_clk_suspend: sensor_sleep_clk_suspend {
+		sensor_sleep_clk_suspend {
 			pins = "gpio3";
 			function = "normal";
 			bias-pull-down;
