@@ -2328,7 +2328,7 @@ int smblib_get_prop_system_temp_level(struct smb_charger *chg,
 int smblib_get_prop_system_temp_level_max(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
-	val->intval = chg->thermal_levels;
+	val->intval = chg->thermal_levels > 0 ? chg->thermal_levels - 1 : 0;
 	return 0;
 }
 
@@ -2490,12 +2490,12 @@ int smblib_set_prop_system_temp_level(struct smb_charger *chg,
 	if (chg->thermal_levels <= 0)
 		return -EINVAL;
 
-	if (val->intval > chg->thermal_levels)
+	if (val->intval >= chg->thermal_levels)
 		return -EINVAL;
 
 	chg->system_temp_level = val->intval;
 
-	if (chg->system_temp_level == (chg->thermal_levels - 1)) {
+	if (chg->system_temp_level >= (chg->thermal_levels - 1)) {
 #ifdef CONFIG_OEM_WIRELESS_CHARGER
 		if (oem_chg_get_property_on_wchg(chg, POWER_SUPPLY_PROP_ONLINE) == OEM_WCHG_DET) {
 			vote(chg->usb_icl_votable, THERMAL_DAEMON_VOTER, true, 0);
