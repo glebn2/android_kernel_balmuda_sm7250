@@ -563,6 +563,7 @@ static void get_config_work(struct work_struct *work)
 			chip->step_chg_warm_config->fcc_cfg[i].high_threshold,
 			chip->step_chg_warm_config->fcc_cfg[i].value);
 	}
+	chip->jeita_fcc_config->param.number_of_steps = 0;
 	for (i = 0; i < MAX_STEP_CHG_ENTRIES; i++) {
 		pr_debug("jeita-fcc-cfg: %ddecidegree ~ %ddecidegre, %duA\n",
 			chip->jeita_fcc_config->fcc_cfg[i].low_threshold,
