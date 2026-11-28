@@ -3166,10 +3166,14 @@ static int ps_als_parse_dt(PS_ALS_DATA *ps_als)
 	SENSOR_ERR_LOG("start");
 
 	child_node = of_get_child_by_name(of_node, "chip-vendor");
-	ps_als->ps_als_vdd_is_ldo = of_property_read_bool(of_node, "stk3338,psals-supply-is-ldo");
-	ps_als->ps_als_vleda_is_gpio = of_property_read_bool(of_node, "stk3338,psals-vleda-is-gpio");
-	ps_als->ps_als_vdd_is_gpio = of_property_read_bool(of_node, "stk3338,psals-vdd-is-gpio");
-	ps_als->ps_als_is_PMIC_supply_ctrl = of_property_read_bool(of_node, "stk3338,psals-PMIC-supply-ctrl");
+	ps_als->ps_als_vdd_is_ldo = of_property_read_bool(of_node, "stk3x5a,psals-supply-is-ldo") ||
+		of_property_read_bool(of_node, "stk3338,psals-supply-is-ldo");
+	ps_als->ps_als_vleda_is_gpio = of_property_read_bool(of_node, "stk3x5a,psals-vleda-is-gpio") ||
+		of_property_read_bool(of_node, "stk3338,psals-vleda-is-gpio");
+	ps_als->ps_als_vdd_is_gpio = of_property_read_bool(of_node, "stk3x5a,psals-vdd-is-gpio") ||
+		of_property_read_bool(of_node, "stk3338,psals-vdd-is-gpio");
+	ps_als->ps_als_is_PMIC_supply_ctrl = of_property_read_bool(of_node, "stk3x5a,psals-PMIC-supply-ctrl") ||
+		of_property_read_bool(of_node, "stk3338,psals-PMIC-supply-ctrl");
 	prox_adj = of_property_read_bool(of_node, "need_prox_thresh_adj");
 
 	if (!child_node) {
@@ -3182,7 +3186,9 @@ static int ps_als_parse_dt(PS_ALS_DATA *ps_als)
 		return -EINVAL;
 	}
 	if(chip_vendor == 1){
-		ps_als->irq_gpio = of_get_named_gpio(of_node, "stk3338,irq-gpio", 0);
+		ps_als->irq_gpio = of_get_named_gpio(of_node, "stk3x5a,irq-gpio", 0);
+		if (ps_als->irq_gpio < 0)
+			ps_als->irq_gpio = of_get_named_gpio(of_node, "stk3338,irq-gpio", 0);
 		SENSOR_D_LOG("ps_als->irq_gpio = %d #################\n",ps_als->irq_gpio);
 		if(ps_als->irq_gpio < 0) {
 			SENSOR_ERR_LOG("failed to get irq GPIO=%d",ps_als->irq_gpio);

@@ -24,12 +24,12 @@
 #define PS_ALS_SET_ALSCTRL2         (0x00)
 #define PS_ALS_SET_INTELLI_WAIT_PS  (0x00)
 #define PS_ALS_SET_SOFT_RESET       (0x00)
-#define PS_ALS_SET_SYSCTRL1         (EN_BGIR_DISABLE)
+#define PS_ALS_SET_SYSCTRL1         (EN_BGIR_ENABLE)
 //#define PS_ALS_SET_PSPDCTRL         (PS_PS3_DISABLE | PS_PS2_DISABLE | PS_PS1_DISABLE | PS_PS0_ENABLE)
 #define PS_ALS_SET_PSPDCTRL         (0x7F)
 #define PS_ALS_SET_INTCTRL2         (EN_ALS_DR_INT_DISABLE | EN_PS_DR_INT_DISABLE)
 #define PS_ALS_SET_THD_PSOFF        (0xFFFF)
-#define PS_ALS_SET_BGIR             (0x7F)
+#define PS_ALS_SET_BGIR             (0x40)
 
 #define COEFFICIENT                 (4)
 const long          data0_coefficient[COEFFICIENT] = {708, 852, 614, 207};
