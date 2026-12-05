@@ -17,6 +17,8 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
+#include <linux/pwm-qti-lpg.h>
+#include <linux/slab.h>
 #include <linux/qpnp/qpnp-pbs.h>
 #include <linux/regmap.h>
 #include <linux/seq_file.h>
@@ -184,6 +186,7 @@ struct qpnp_lpg_channel {
 	u8				src_sel;
 	u8				subtype;
 	bool				lut_written;
+	bool				custom_lut;
 	u64				current_period_ns;
 	u64				current_duty_ns;
 };
@@ -756,8 +759,8 @@ static void __qpnp_lpg_calc_pwm_period(u64 period_ns,
 	 *
 	 * Searching the closest settings for the requested PWM period.
 	 */
-	if (lpg->chip->use_sdam)
-		/* SDAM pattern control can only use 9 bit resolution */
+	if (lpg->chip->use_sdam || lpg->custom_lut)
+		/* SDAM / custom LUT pattern control requires 9-bit resolution */
 		n = 1;
 	else
 		n = 0;
@@ -850,6 +853,20 @@ static int qpnp_lpg_config(struct qpnp_lpg_channel *lpg,
 		return -EINVAL;
 	}
 
+	if (lpg->custom_lut && lpg->src_sel == LUT_PATTERN) {
+		if (period_ns != lpg->current_period_ns)
+			__qpnp_lpg_calc_pwm_period(period_ns, &lpg->pwm_config);
+		if (period_ns != lpg->current_period_ns ||
+			duty_ns != lpg->current_duty_ns)
+			__qpnp_lpg_calc_pwm_duty(period_ns, duty_ns, &lpg->pwm_config);
+		rc = qpnp_lpg_set_pwm_config(lpg);
+		if (rc < 0)
+			return rc;
+		lpg->current_period_ns = period_ns;
+		lpg->current_duty_ns = duty_ns;
+		return 0;
+	}
+
 	pwm_val_table = kcalloc(lpg->ramp_config.pattern_length, sizeof(u32), GFP_KERNEL);
 	if (!pwm_val_table)
 		return -ENOMEM;
@@ -875,8 +892,8 @@ static int qpnp_lpg_config(struct qpnp_lpg_channel *lpg,
 		lpg->ramp_config.step_ms = 54;
 	}
 
-	dev_err(lpg->chip->dev, "%s step_ms = %d, pause_lo_count = %d, pause_ho_count = %d\n",__func__, lpg->ramp_config.step_ms, lpg->ramp_config.pause_lo_count, lpg->ramp_config.pause_hi_count);
-	dev_err(lpg->chip->dev, "%s src_sel = %d\n",__func__,lpg->src_sel);
+	dev_dbg(lpg->chip->dev, "%s step_ms = %d, pause_lo_count = %d, pause_hi_count = %d\n", __func__, lpg->ramp_config.step_ms, lpg->ramp_config.pause_lo_count, lpg->ramp_config.pause_hi_count);
+	dev_dbg(lpg->chip->dev, "%s src_sel = %d\n", __func__, lpg->src_sel);
 
 	if (period_ns != lpg->current_period_ns) {
 		__qpnp_lpg_calc_pwm_period(period_ns, &lpg->pwm_config);
@@ -1005,7 +1022,7 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 					LPG_EN_RAMP_GEN_MASK;
 	val = lpg->src_sel << LPG_PWM_SRC_SELECT_SHIFT;
 
-	dev_err(chip->dev, "%s src_sel = %d\n",__func__, lpg->src_sel);
+	dev_dbg(chip->dev, "%s src_sel = %d\n", __func__, lpg->src_sel);
 
 	if (lpg->src_sel == LUT_PATTERN && !chip->use_sdam)
 		val |= 1 << LPG_EN_RAMP_GEN_SHIFT;
@@ -1044,11 +1061,16 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 	if (lpg->src_sel == LUT_PATTERN && en) {
 		val = 1 << lpg->lpg_idx;
 		for (i = 0; i < chip->num_lpgs; i++) {
-			if (chip->lpg_group == NULL)
-				break;
-			if (chip->lpg_group[i] == 0)
-				break;
-			lpg_idx = chip->lpg_group[i] - 1;
+			if (chip->lpg_group != NULL) {
+				if (chip->lpg_group[i] == 0)
+					break;
+				lpg_idx = chip->lpg_group[i] - 1;
+			} else {
+				/* Sync all active modulated channels sharing this LUT */
+				lpg_idx = i;
+				if (lpg_idx == lpg->lpg_idx)
+					continue;
+			}
 			pwm = &chip->pwm_chip.pwms[lpg_idx];
 			if ((pwm_get_output_type(pwm) == PWM_OUTPUT_MODULATED)
 						&& pwm_is_enabled(pwm)) {
@@ -1096,7 +1118,7 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 		return 0;
 	}
 
-	dev_err(pwm_chip->dev, "%s src_sel = %d\n",__func__, lpg->src_sel);
+	dev_dbg(pwm_chip->dev, "%s src_sel = %d\n", __func__, lpg->src_sel);
 
 	src_sel = (output_type == PWM_OUTPUT_MODULATED) ?
 				LUT_PATTERN : PWM_VALUE;
@@ -1154,7 +1176,7 @@ static int qpnp_lpg_pwm_set_output_type(struct pwm_chip *pwm_chip,
 			return rc;
 		}
 
-		dev_err(pwm_chip->dev, "%s Config PWM for channel %d\n",__func__, lpg->lpg_idx);
+		dev_dbg(pwm_chip->dev, "%s Config PWM for channel %d\n", __func__, lpg->lpg_idx);
 
 		rc = qpnp_lpg_pwm_src_enable(lpg, true);
 		if (rc < 0) {
@@ -1216,7 +1238,7 @@ static int qpnp_lpg_pwm_set_output_pattern(struct pwm_chip *pwm_chip,
 
 	lpg->lut_written = true;
 	memcpy(lpg->ramp_config.pattern, percentages,
-			output_pattern->num_entries);
+			output_pattern->num_entries * sizeof(u32));
 	lpg->ramp_config.hi_idx = lpg->ramp_config.lo_idx +
 				output_pattern->num_entries - 1;
 
@@ -1233,6 +1255,63 @@ err:
 
 	return rc;
 }
+
+int qpnp_lpg_set_custom_lut(struct pwm_device *pwm,
+			    const struct qpnp_lpg_lut_params *params)
+{
+	struct qpnp_lpg_channel *lpg;
+	struct qpnp_lpg_lut *lut;
+	u8 addr, lsb, msb;
+	u32 i, v;
+	int rc = 0;
+
+	if (!pwm || !pwm->chip || !params || !params->pattern ||
+	    params->pattern_length == 0)
+		return -EINVAL;
+
+	lpg = pwm_dev_to_qpnp_lpg(pwm->chip, pwm);
+	if (!lpg || !lpg->chip || !lpg->chip->lut || lpg->chip->use_sdam)
+		return -ENODEV;
+
+	if ((u32)params->lo_idx + params->pattern_length > QPNP_LPG_LUT_MAX_SLOTS)
+		return -EINVAL;
+
+	lut = lpg->chip->lut;
+	mutex_lock(&lut->lock);
+	addr = REG_LPG_LUT_0_LSB + params->lo_idx * 2;
+	for (i = 0; i < params->pattern_length; i++) {
+		v = params->pattern[i];
+		if (v > QPNP_LPG_LUT_MAX_VAL)
+			v = QPNP_LPG_LUT_MAX_VAL;
+		lsb = v & 0xff;
+		msb = (v >> 8) & LPG_LUT_VALUE_MSB_MASK;
+		rc = qpnp_lut_write(lut, addr++, lsb);
+		if (rc < 0)
+			goto unlock;
+		rc = qpnp_lut_write(lut, addr++, msb);
+		if (rc < 0)
+			goto unlock;
+	}
+unlock:
+	mutex_unlock(&lut->lock);
+	if (rc < 0)
+		return rc;
+
+	lpg->ramp_config.lo_idx = params->lo_idx;
+	lpg->ramp_config.hi_idx = params->hi_idx;
+	lpg->ramp_config.step_ms = params->step_ms ? params->step_ms : 1;
+	lpg->ramp_config.pause_lo_count = params->pause_lo_count;
+	lpg->ramp_config.pause_hi_count = params->pause_hi_count;
+	lpg->ramp_config.ramp_dir_low_to_hi = params->ramp_dir_low_to_hi;
+	lpg->ramp_config.pattern_repeat = params->pattern_repeat;
+	lpg->ramp_config.toggle = params->toggle;
+	lpg->ramp_config.pattern_length = params->pattern_length;
+	lpg->lut_written = true;
+	lpg->custom_lut = true;
+
+	return qpnp_lpg_set_ramp_config(lpg);
+}
+EXPORT_SYMBOL_GPL(qpnp_lpg_set_custom_lut);
 
 static int qpnp_lpg_pwm_enable(struct pwm_chip *pwm_chip,
 				struct pwm_device *pwm)

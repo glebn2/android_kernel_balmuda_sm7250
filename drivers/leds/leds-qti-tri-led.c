@@ -20,6 +20,8 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pwm.h>
+#include <linux/pwm-qti-lpg.h>
+#include <linux/slab.h>
 #include <linux/regmap.h>
 #include <linux/types.h>
 #include <linux/kc_leds_drv.h>
@@ -41,6 +43,14 @@
 #define TRILED_NUM_MAX			3
 
 #define PWM_PERIOD_DEFAULT_NS		1000000
+#define TRILED_LUT_MAX_ENTRIES		16
+#define TRILED_BREATH_STEP_MS		65
+#define TRILED_BREATH_PAUSE_LO		6
+#define TRILED_BREATH_PAUSE_HI		2
+
+static const u8 triled_breath_curve[TRILED_LUT_MAX_ENTRIES] = {
+	0, 1, 3, 6, 11, 18, 27, 38, 50, 63, 75, 85, 92, 97, 99, 100,
+};
 
 struct pwm_setting {
 	u64	pre_period_ns;
@@ -68,6 +78,13 @@ struct qpnp_led_dev {
 	u8			id;
 	bool			blinking;
 	bool			breathing;
+	bool			lut_blink;
+	u8			lut_start_idx;
+	u32			lut_duty_pcts[TRILED_LUT_MAX_ENTRIES];
+	u32			lut_duty_len;
+	u32			lut_pause_lo_ms;
+	u32			lut_pause_hi_ms;
+	u16			lut_ramp_step_ms;
 };
 
 struct qpnp_tri_led_chip {
@@ -123,7 +140,7 @@ static int __tri_led_config_pwm(struct qpnp_led_dev *led,
 	pstate.enabled = !!(pwm->duty_ns != 0);
 	pstate.period = pwm->period_ns;
 	pstate.duty_cycle = pwm->duty_ns;
-	pstate.output_type = led->led_setting.breath ?
+	pstate.output_type = (led->led_setting.breath || led->lut_blink) ?
 		PWM_OUTPUT_MODULATED : PWM_OUTPUT_FIXED;
 	/* Use default pattern in PWM device */
 	pstate.output_pattern = NULL;
@@ -230,9 +247,77 @@ static int qpnp_tri_led_set(struct qpnp_led_dev *led)
 
 		if (period_ns < duty_ns && duty_ns != 0)
 			period_ns = duty_ns + 1;
+	} else if (led->lut_blink) {
+		u32 pat[TRILED_LUT_MAX_ENTRIES];
+		struct qpnp_lpg_lut_params lp = {};
+		u32 i, step_ms, len = led->lut_duty_len;
+		bool any_nonzero = false;
+
+		period_ns = led->pwm_setting.pre_period_ns ?
+			led->pwm_setting.pre_period_ns : PWM_PERIOD_DEFAULT_NS;
+		if (len == 0 || len > TRILED_LUT_MAX_ENTRIES)
+			len = 0;
+		for (i = 0; i < len; i++) {
+			u32 pct = min_t(u32, led->lut_duty_pcts[i], 100);
+			pat[i] = (pct * QPNP_LPG_LUT_MAX_VAL + 50) / 100;
+			if (pat[i] > 0)
+				any_nonzero = true;
+		}
+		if (!any_nonzero) {
+			duty_ns = 0;
+		} else {
+			step_ms = led->lut_ramp_step_ms ? led->lut_ramp_step_ms : 50;
+			lp.lo_idx = led->lut_start_idx;
+			if ((u32)lp.lo_idx + len > QPNP_LPG_LUT_MAX_SLOTS)
+				lp.lo_idx = (led->id * 8) % (QPNP_LPG_LUT_MAX_SLOTS - len);
+			lp.hi_idx = lp.lo_idx + len - 1;
+			lp.step_ms = (u16)min_t(u32, step_ms, 0xffff);
+			lp.pause_lo_count = (u8)min_t(u32, led->lut_pause_lo_ms / step_ms, 255);
+			lp.pause_hi_count = (u8)min_t(u32, led->lut_pause_hi_ms / step_ms, 255);
+			lp.ramp_dir_low_to_hi = true;
+			lp.pattern_repeat = true;
+			lp.toggle = true;
+			lp.pattern = pat;
+			lp.pattern_length = len;
+			rc = qpnp_lpg_set_custom_lut(led->pwm_dev, &lp);
+			if (rc < 0)
+				return rc;
+			duty_ns = period_ns;
+		}
 	} else if (led->led_setting.breath) {
-		duty_ns = led->led_setting.on_ms;
-		period_ns = led->led_setting.off_ms;
+		u32 pat[TRILED_LUT_MAX_ENTRIES];
+		struct qpnp_lpg_lut_params lp = {};
+		u32 i, level = brightness;
+
+		period_ns = led->pwm_setting.pre_period_ns ?
+			led->pwm_setting.pre_period_ns : PWM_PERIOD_DEFAULT_NS;
+		if (level == LED_OFF) {
+			duty_ns = 0;
+		} else {
+			if (level > LED_FULL)
+				level = LED_FULL;
+			for (i = 0; i < TRILED_LUT_MAX_ENTRIES; i++) {
+				pat[i] = ((u32)triled_breath_curve[i] * level *
+					  QPNP_LPG_LUT_MAX_VAL + (100 * LED_FULL / 2)) /
+					 (100 * LED_FULL);
+			}
+			if (pat[TRILED_LUT_MAX_ENTRIES - 1] == 0)
+				pat[TRILED_LUT_MAX_ENTRIES - 1] = 1;
+			lp.lo_idx = led->id * TRILED_LUT_MAX_ENTRIES;
+			lp.hi_idx = lp.lo_idx + TRILED_LUT_MAX_ENTRIES - 1;
+			lp.step_ms = TRILED_BREATH_STEP_MS;
+			lp.pause_lo_count = TRILED_BREATH_PAUSE_LO;
+			lp.pause_hi_count = TRILED_BREATH_PAUSE_HI;
+			lp.ramp_dir_low_to_hi = true;
+			lp.pattern_repeat = true;
+			lp.toggle = true;
+			lp.pattern = pat;
+			lp.pattern_length = TRILED_LUT_MAX_ENTRIES;
+			rc = qpnp_lpg_set_custom_lut(led->pwm_dev, &lp);
+			if (rc < 0)
+				return rc;
+			duty_ns = period_ns;
+		}
 	} else {
 		/* Use initial period if no blinking is required */
 		period_ns = led->pwm_setting.pre_period_ns;
@@ -260,13 +345,17 @@ static int qpnp_tri_led_set(struct qpnp_led_dev *led)
 	}
 
 	if (led->led_setting.blink) {
-		led->cdev.brightness = LED_FULL;
+		led->cdev.brightness = led->led_setting.brightness ?
+			led->led_setting.brightness : LED_FULL;
 		led->blinking = true;
 		led->breathing = false;
+	} else if (led->lut_blink) {
+		led->blinking = (duty_ns != 0);
+		led->breathing = false;
 	} else if (led->led_setting.breath) {
-		led->cdev.brightness = LED_FULL;
+		led->cdev.brightness = led->led_setting.brightness;
 		led->blinking = false;
-		led->breathing = true;
+		led->breathing = (duty_ns != 0);
 	} else {
 		led->cdev.brightness = led->led_setting.brightness;
 		led->blinking = false;
@@ -291,7 +380,7 @@ int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
 		brightness = LED_FULL;
 
 	if (brightness == led->led_setting.brightness &&
-			!led->blinking && !led->breathing) {
+			!led->blinking && !led->breathing && !led->lut_blink) {
 		mutex_unlock(&led->lock);
 		return 0;
 	}
@@ -303,6 +392,7 @@ int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
 		led->led_setting.on_ms = 0;
 	led->led_setting.blink = false;
 	led->led_setting.breath = false;
+	led->lut_blink = false;
 
 	rc = qpnp_tri_led_set(led);
 	if (rc)
@@ -327,7 +417,7 @@ int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 		brightness = LED_FULL;
 
 	if (brightness == led->led_setting.brightness &&
-			!led->blinking && !led->breathing) {
+			!led->blinking && !led->breathing && !led->lut_blink) {
 		mutex_unlock(&led->lock);
 		return 0;
 	}
@@ -339,6 +429,7 @@ int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 		led->led_setting.on_ms = 0;
 	led->led_setting.blink = false;
 	led->led_setting.breath = false;
+	led->lut_blink = false;
 
 	rc = qpnp_tri_led_set(led);
 	if (rc)
@@ -395,9 +486,11 @@ int qpnp_tri_led_set_blink(struct led_classdev *led_cdev,
 	} else {
 		led->led_setting.on_ms = *on_ms;
 		led->led_setting.off_ms = *off_ms;
-		led->led_setting.brightness = led->cdev.brightness;
-		// led->led_setting.blink = true
-		// led->led_setting.breath = false;
+		led->led_setting.brightness = led->cdev.brightness ?
+			led->cdev.brightness : LED_FULL;
+		led->led_setting.blink = true;
+		led->led_setting.breath = false;
+		led->lut_blink = false;
 	}
 
 	rc = qpnp_tri_led_set(led);
@@ -422,25 +515,34 @@ static ssize_t breath_show(struct device *dev, struct device_attribute *attr,
 static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
 						const char *buf, size_t count)
 {
-	int rc;
+	int rc = 0;
 	bool breath;
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct qpnp_led_dev *led =
 		container_of(led_cdev, struct qpnp_led_dev, cdev);
-    
+
 	rc = kstrtobool(buf, &breath);
 	if (rc < 0)
 		return rc;
 
-	cancel_work_sync(&led_cdev->set_brightness_work);
+	/* Ensure any pending brightness write completes instead of dropping it */
+	flush_work(&led_cdev->set_brightness_work);
 
 	mutex_lock(&led->lock);
-	if (led->breathing == breath)
+	if (!breath && !led->breathing && !led->lut_blink &&
+	    led->led_setting.brightness == LED_OFF)
 		goto unlock;
 
 	led->led_setting.blink = false;
+	led->lut_blink = false;
 	led->led_setting.breath = breath;
-	led->led_setting.brightness = breath ? LED_FULL : LED_OFF;
+	if (breath) {
+		if (led->led_setting.brightness == LED_OFF)
+			led->led_setting.brightness =
+				led->cdev.brightness ? led->cdev.brightness : LED_FULL;
+	} else {
+		led->led_setting.brightness = LED_OFF;
+	}
 	rc = qpnp_tri_led_set(led);
 	if (rc < 0)
 		dev_err(led->chip->dev, "Set led failed for %s, rc=%d\n",
@@ -451,9 +553,206 @@ unlock:
 	return (rc < 0) ? rc : count;
 }
 
+static ssize_t start_idx_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", led->lut_start_idx);
+}
+
+static ssize_t start_idx_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	u32 val;
+	int rc = kstrtou32(buf, 10, &val);
+	if (rc < 0)
+		return rc;
+	if (val >= QPNP_LPG_LUT_MAX_SLOTS)
+		return -EINVAL;
+	mutex_lock(&led->lock);
+	led->lut_start_idx = (u8)val;
+	mutex_unlock(&led->lock);
+	return count;
+}
+
+static ssize_t duty_pcts_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	size_t len = 0;
+	u32 i;
+	mutex_lock(&led->lock);
+	for (i = 0; i < led->lut_duty_len; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%u",
+				 i ? "," : "", led->lut_duty_pcts[i]);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+	mutex_unlock(&led->lock);
+	return len;
+}
+
+static ssize_t duty_pcts_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	char *dup, *cur, *tok;
+	u32 vals[TRILED_LUT_MAX_ENTRIES];
+	u32 n = 0;
+	int rc = 0;
+
+	dup = kstrndup(buf, min_t(size_t, count, PAGE_SIZE - 1), GFP_KERNEL);
+	if (!dup)
+		return -ENOMEM;
+	cur = strim(dup);
+	while ((tok = strsep(&cur, ", ")) != NULL) {
+		u32 v;
+		if (*tok == '\0')
+			continue;
+		if (n >= TRILED_LUT_MAX_ENTRIES) {
+			rc = -EINVAL;
+			goto out;
+		}
+		rc = kstrtou32(tok, 10, &v);
+		if (rc < 0)
+			goto out;
+		vals[n++] = min_t(u32, v, 100);
+	}
+	if (n == 0) {
+		rc = -EINVAL;
+		goto out;
+	}
+	mutex_lock(&led->lock);
+	memcpy(led->lut_duty_pcts, vals, n * sizeof(u32));
+	led->lut_duty_len = n;
+	mutex_unlock(&led->lock);
+out:
+	kfree(dup);
+	return rc < 0 ? rc : count;
+}
+
+static ssize_t pause_lo_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", led->lut_pause_lo_ms);
+}
+
+static ssize_t pause_lo_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	u32 val;
+	int rc = kstrtou32(buf, 10, &val);
+	if (rc < 0)
+		return rc;
+	mutex_lock(&led->lock);
+	led->lut_pause_lo_ms = val;
+	mutex_unlock(&led->lock);
+	return count;
+}
+
+static ssize_t pause_hi_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", led->lut_pause_hi_ms);
+}
+
+static ssize_t pause_hi_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	u32 val;
+	int rc = kstrtou32(buf, 10, &val);
+	if (rc < 0)
+		return rc;
+	mutex_lock(&led->lock);
+	led->lut_pause_hi_ms = val;
+	mutex_unlock(&led->lock);
+	return count;
+}
+
+static ssize_t ramp_step_ms_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", led->lut_ramp_step_ms);
+}
+
+static ssize_t ramp_step_ms_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	u32 val;
+	int rc = kstrtou32(buf, 10, &val);
+	if (rc < 0)
+		return rc;
+	mutex_lock(&led->lock);
+	led->lut_ramp_step_ms = (u16)clamp_t(u32, val, 1, 0xffff);
+	mutex_unlock(&led->lock);
+	return count;
+}
+
+static ssize_t blink_show(struct device *dev, struct device_attribute *attr,
+			  char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", led->lut_blink ? 1 : 0);
+}
+
+static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
+			   const char *buf, size_t count)
+{
+	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+	struct qpnp_led_dev *led = container_of(led_cdev,
+						struct qpnp_led_dev, cdev);
+	bool en;
+	int rc = kstrtobool(buf, &en);
+	if (rc < 0)
+		return rc;
+
+	flush_work(&led_cdev->set_brightness_work);
+
+	mutex_lock(&led->lock);
+	led->led_setting.blink = false;
+	led->led_setting.breath = false;
+	led->lut_blink = en;
+	if (!en)
+		led->led_setting.brightness = LED_OFF;
+	rc = qpnp_tri_led_set(led);
+	if (rc < 0)
+		dev_err(led->chip->dev, "Set lut_blink failed for %s, rc=%d\n",
+			led->label, rc);
+	mutex_unlock(&led->lock);
+	return (rc < 0) ? rc : count;
+}
+
 static DEVICE_ATTR_RW(breath);
+static DEVICE_ATTR_RW(blink);
+static DEVICE_ATTR_RW(start_idx);
+static DEVICE_ATTR_RW(duty_pcts);
+static DEVICE_ATTR_RW(pause_lo);
+static DEVICE_ATTR_RW(pause_hi);
+static DEVICE_ATTR_RW(ramp_step_ms);
 static const struct attribute *breath_attrs[] = {
 	&dev_attr_breath.attr,
+	&dev_attr_blink.attr,
+	&dev_attr_start_idx.attr,
+	&dev_attr_duty_pcts.attr,
+	&dev_attr_pause_lo.attr,
+	&dev_attr_pause_hi.attr,
+	&dev_attr_ramp_step_ms.attr,
 	NULL
 };
 
@@ -483,6 +782,8 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 		led->cdev.blink_set = qpnp_tri_led_set_blink;
 		led->cdev.default_trigger = led->default_trigger;
 		led->cdev.brightness = LED_OFF;
+		led->lut_start_idx = led->id * 8;
+		led->lut_ramp_step_ms = 50;
 
 		if (rgb_en[i]) {
 			rc = qpnp_tri_led_set_brightness(&chip->leds[i].cdev, LED_FULL);
