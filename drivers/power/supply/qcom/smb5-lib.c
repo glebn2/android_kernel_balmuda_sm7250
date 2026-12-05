@@ -6519,19 +6519,19 @@ static void smblib_handle_rp_change(struct smb_charger *chg, int typec_mode)
 						chg->typec_mode, typec_mode);
 }
 
-static void smblib_lpd_launch_ra_open_work(struct smb_charger *chg)
+static int smblib_lpd_launch_ra_open_work(struct smb_charger *chg)
 {
 	u8 stat;
 	int rc;
 
 	if (chg->lpd_disabled)
-		return;
+		return -EOPNOTSUPP;
 
 	rc = smblib_read(chg, TYPE_C_MISC_STATUS_REG, &stat);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read TYPE_C_MISC_STATUS_REG rc=%d\n",
 			rc);
-		return;
+		return rc;
 	}
 
 	if (!(stat & TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT)
@@ -6542,12 +6542,17 @@ static void smblib_lpd_launch_ra_open_work(struct smb_charger *chg)
 		schedule_delayed_work(&chg->lpd_ra_open_work,
 						msecs_to_jiffies(300));
 	}
+
+	return stat;
 }
 
 irqreturn_t typec_or_rid_detection_change_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
 	struct smb_charger *chg = irq_data->parent_data;
+	union power_supply_propval present;
+	enum lpd_stage stage;
+	int stat;
 
 	smblib_dbg(chg, PR_INTERRUPT, "IRQ: %s\n", irq_data->name);
 
@@ -6579,10 +6584,31 @@ irqreturn_t typec_or_rid_detection_change_irq_handler(int irq, void *data)
 	if (chg->pr_swap_in_progress || chg->pd_hard_reset)
 		goto out;
 
-	smblib_lpd_launch_ra_open_work(chg);
+	stat = smblib_lpd_launch_ra_open_work(chg);
+	if (!chg->usb_psy)
+		goto out;
 
-	if (chg->usb_psy)
-		power_supply_changed(chg->usb_psy);
+	/*
+	 * A dry RID edge with no CC or VBUS attachment can leave the USB
+	 * supply unchanged. Attach, CC and VBUS have their own notifiers.
+	 * Keep the LPD work and notify on ambiguous or active status.
+	 */
+	stage = READ_ONCE(chg->lpd_stage);
+	if (stat >= 0 &&
+	    !(stat & (CC_ATTACHED_BIT | TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT |
+		      TYPEC_WATER_DETECTION_STATUS_BIT |
+		      TYPEC_VBUS_ERROR_STATUS_BIT)) &&
+	    READ_ONCE(chg->sink_src_mode) == UNATTACHED_MODE &&
+	    READ_ONCE(chg->typec_mode) == POWER_SUPPLY_TYPEC_NONE &&
+	    READ_ONCE(chg->power_role) == POWER_SUPPLY_TYPEC_PR_DUAL &&
+	    (stage == LPD_STAGE_NONE || stage == LPD_STAGE_FLOAT) &&
+	    !READ_ONCE(chg->moisture_present) && !READ_ONCE(chg->pd_active) &&
+	    !READ_ONCE(chg->early_usb_attach) &&
+	    !READ_ONCE(chg->pr_lock_in_progress) &&
+	    !smblib_get_prop_usb_present(chg, &present) && !present.intval)
+		goto out;
+
+	power_supply_changed(chg->usb_psy);
 
 out:
 	return IRQ_HANDLED;
@@ -8089,7 +8115,9 @@ static void smblib_lpd_ra_open_work(struct work_struct *work)
 		chg->lpd_reason = LPD_MOISTURE_DETECTED;
 		chg->moisture_present =  true;
 		vote(chg->usb_icl_votable, LPD_VOTER, true, 0);
-
+		/* Publish the moisture change after sampling, like src_lpd. */
+		if (chg->usb_psy)
+			power_supply_changed(chg->usb_psy);
 	} else {
 		/* Floating cable, disable water detection irq temporarily */
 		rc = smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
