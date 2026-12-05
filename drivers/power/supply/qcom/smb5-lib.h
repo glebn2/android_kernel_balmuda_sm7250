@@ -99,6 +99,7 @@ enum print_reason {
 #define SDP_50_MA			50000
 #define SDP_100_MA			100000
 #define SDP_CURRENT_UA			475000
+#define FALSE_SDP_CHECK_DELAY_MS	300
 #define CDP_CURRENT_UA			1425000
 #define DCP_CURRENT_UA			1425000
 #define HVDCP_CURRENT_UA		3000000

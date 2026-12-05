@@ -8350,7 +8350,6 @@ static void smblib_iio_deinit(struct smb_charger *chg)
 		iio_channel_release(chg->iio.smb_temp_chan);
 }
 
-#define FALSE_SDP_CHECK_DELAY_MS	300
 static void smblib_false_sdp_check_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
