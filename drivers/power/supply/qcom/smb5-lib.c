@@ -5935,6 +5935,9 @@ static void smblib_handle_apsd_done(struct smb_charger *chg, bool rising)
 
 	apsd_result = smblib_update_usb_type(chg);
 
+	schedule_delayed_work(&chg->false_sdp_check_work,
+			msecs_to_jiffies(FALSE_SDP_CHECK_DELAY_MS));
+
 	update_sw_icl_max(chg, apsd_result->pst);
 
 	switch (apsd_result->bit) {
@@ -6483,6 +6486,7 @@ static void typec_src_removal(struct smb_charger *chg)
 
 	del_timer_sync(&chg->apsd_timer);
 	chg->apsd_ext_timeout = false;
+	cancel_delayed_work_sync(&chg->false_sdp_check_work);
 }
 
 static void typec_mode_unattached(struct smb_charger *chg)
@@ -8318,6 +8322,33 @@ static void smblib_iio_deinit(struct smb_charger *chg)
 		iio_channel_release(chg->iio.smb_temp_chan);
 }
 
+#define FALSE_SDP_CHECK_DELAY_MS	300
+static void smblib_false_sdp_check_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+					false_sdp_check_work.work);
+	int rc, icl_ua = 0;
+
+	if (chg->real_charger_type != POWER_SUPPLY_TYPE_USB)
+		return;
+
+	rc = smblib_get_charge_param(chg, &chg->param.usb_icl, &icl_ua);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't get usb_icl rc=%d\n", rc);
+		return;
+	}
+
+	if (icl_ua <= SDP_100_MA) {
+		smblib_dbg(chg, PR_MISC,
+			"False SDP detected (icl_ua=%d), rerunning APSD\n",
+			icl_ua);
+		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
+			is_flash_active(chg) ? SDP_CURRENT_UA : SDP_100_MA);
+		vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+		smblib_rerun_apsd(chg);
+	}
+}
+
 int smblib_init(struct smb_charger *chg)
 {
 	union power_supply_propval prop_val;
@@ -8352,6 +8383,8 @@ int smblib_init(struct smb_charger *chg)
 
 	INIT_DELAYED_WORK(&chg->role_reversal_check,
 					smblib_typec_role_check_work);
+	INIT_DELAYED_WORK(&chg->false_sdp_check_work,
+					smblib_false_sdp_check_work);
 	INIT_DELAYED_WORK(&chg->oem_slow_charger_work, oem_smblib_slow_charger_work);
 	INIT_DELAYED_WORK(&chg->oem_err_charger_work, oem_smblib_err_charger_work);
 #ifdef CONFIG_KC_USB_SWIC
@@ -8511,6 +8544,7 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
 		cancel_delayed_work_sync(&chg->usbov_dbc_work);
 		cancel_delayed_work_sync(&chg->role_reversal_check);
+		cancel_delayed_work_sync(&chg->false_sdp_check_work);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		cancel_delayed_work_sync(&chg->oem_slow_charger_work);
 		cancel_delayed_work_sync(&chg->oem_err_charger_work);
