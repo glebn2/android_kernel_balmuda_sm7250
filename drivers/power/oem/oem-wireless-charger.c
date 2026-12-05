@@ -711,7 +711,8 @@ static void oem_wireless_i2c_read_work(struct work_struct *work)
 		msleep(I2C_RETRY_DELAY);
 		}
 
-	//rc = oem_qiic_param_write(chip->charger_type);
+	if (!chip->wchg_icwrite_disable)
+		oem_qiic_param_write(chip->charger_type);
 }
 
 static irqreturn_t wchg_det_handler(int irq, void *_chip)
