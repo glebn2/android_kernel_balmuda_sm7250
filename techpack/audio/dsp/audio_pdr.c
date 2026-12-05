@@ -4,6 +4,7 @@
  */
 
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <soc/qcom/service-locator.h>
 #include <soc/qcom/service-notifier.h>
@@ -17,6 +18,8 @@ static struct pd_qmi_client_data audio_pdr_services[AUDIO_PDR_DOMAIN_MAX] = {
 };
 
 struct srcu_notifier_head audio_pdr_cb_list;
+static DEFINE_MUTEX(audio_pdr_state_lock);
+static unsigned long audio_pdr_curr_state = AUDIO_PDR_FRAMEWORK_DOWN;
 
 static int audio_pdr_locator_callback(struct notifier_block *this,
 				      unsigned long opcode, void *data)
@@ -47,6 +50,9 @@ static int audio_pdr_locator_callback(struct notifier_block *this,
 			audio_pdr_services[AUDIO_PDR_DOMAIN_ADSP].
 			total_domains);
 done:
+	mutex_lock(&audio_pdr_state_lock);
+	audio_pdr_curr_state = pdr_state;
+	mutex_unlock(&audio_pdr_state_lock);
 	srcu_notifier_call_chain(&audio_pdr_cb_list, pdr_state, NULL);
 	return NOTIFY_OK;
 }
@@ -70,7 +76,18 @@ int audio_pdr_register(struct notifier_block *nb)
 		pr_err("%s: Notifier block is NULL\n", __func__);
 		return -EINVAL;
 	}
-	return srcu_notifier_chain_register(&audio_pdr_cb_list, nb);
+	{
+		int ret;
+		unsigned long state;
+
+		mutex_lock(&audio_pdr_state_lock);
+		ret = srcu_notifier_chain_register(&audio_pdr_cb_list, nb);
+		state = audio_pdr_curr_state;
+		mutex_unlock(&audio_pdr_state_lock);
+		if (!ret && state == AUDIO_PDR_FRAMEWORK_UP && nb->notifier_call)
+			nb->notifier_call(nb, state, NULL);
+		return ret;
+	}
 }
 EXPORT_SYMBOL(audio_pdr_register);
 
