@@ -36,6 +36,7 @@
 #define DEFAULT_WCHG_ICL		(900 * 1000)
 #define DEFAULT_WCHG_MSEC		(500)
 #define DEFAULT_CCCV_THRESH		(4340 * 1000)
+#define DEFAULT_FV_MAX_UV		(4380 * 1000)
 #define DEFAULT_WARM_THRESH		(431)
 #define DEFAULT_TEMP_HYSTERESIS	(20)
 #define DEFAULT_TEMP			(600)
@@ -100,9 +101,14 @@ struct oem_wchg_chip {
 	struct delayed_work		wchg_init_work;
 	struct delayed_work		wchg_temp_work;
 	struct votable			*awake_votable;
+	struct votable			*fv_votable;
 	bool					resume_completed;
 	bool					initialized;
 	bool					wchg_dummy;
+	bool					wchg_fv_voted;
+	bool					wchg_icwrite_disable;
+	bool					wchg_det_invert;
+	bool					wchg_check_temp_enable;
 	int						wchg_nen;
 	int						wchg_en;
 	int						wchg_int_n;
@@ -141,6 +147,8 @@ struct oem_wchg_chip {
 	int						wchg_bpp_step_init_ua;
 	int						wchg_epp_step_init_ua;
 	int						wchg_steble_msec;
+	int						fv_max_uv;
+	int						wchg_fv_uv;
 	int						wchg_cccv_threshold;
 	int						wchg_cccv_threshold_warm;
 	int						wchg_jeita_warm_thresh;
@@ -219,7 +227,8 @@ static int is_wireless_present(struct oem_wchg_chip *chip)
 	if (!chip->initialized) {
 		pr_err("not initialized.");
 	} else {
-		present = !gpio_get_value(chip->wchg_det_n);
+		int val = gpio_get_value(chip->wchg_det_n);
+		present = chip->wchg_det_invert ? !val : !!val;
 	}
 
 	return present;
@@ -661,7 +670,6 @@ static void oem_wireless_qfactor_write_work(struct work_struct *work)
 		msleep(I2C_RETRY_DELAY);
 	}
 }
-/*
 static irqreturn_t wchg_int_handler(int irq, void *_chip)
 {
 	int wchg_int_val = gpio_get_value(the_chip->wchg_int_n);
@@ -676,7 +684,6 @@ static irqreturn_t wchg_int_handler(int irq, void *_chip)
 
 	return IRQ_HANDLED;
 }
-*/
 static void oem_wireless_i2c_read_work(struct work_struct *work)
 {
 	struct oem_wchg_chip *chip = container_of(work,
@@ -766,7 +773,8 @@ static void oem_wireless_chg_work(struct work_struct *work)
 			break;
 		case WCHG_STABLE:
 			rc = oem_check_cv_threshold(chip);
-			rc = oem_check_temp_threshold(chip);
+			if (chip->wchg_check_temp_enable)
+				rc = oem_check_temp_threshold(chip);
 		case WCHG_CV:
 		case WCHG_FULL:
 			rc = oem_check_full(chip);
@@ -854,6 +862,25 @@ static int oem_wireless_chg_set_property(struct power_supply *psy,
 
 	switch (prop) {
 	case POWER_SUPPLY_PROP_PRESENT:
+		if (!chip->fv_votable)
+			chip->fv_votable = find_votable("FV");
+		if (chip->fv_votable && chip->wchg_fv_uv) {
+			if (val->intval) {
+				vote(chip->fv_votable, OEM_DET_WCHG_VOTER,
+					true, chip->wchg_fv_uv);
+			} else {
+				if (chip->wchg_fv_voted) {
+					chip->wchg_fv_voted = false;
+					ret.intval = chip->fv_max_uv;
+					rc = power_supply_set_property(
+						chip->batt_psy,
+						POWER_SUPPLY_PROP_VOLTAGE_MAX,
+						&ret);
+				}
+				vote(chip->fv_votable, OEM_DET_WCHG_VOTER,
+					false, 0);
+			}
+		}
 		dcin_det_handler(chip);
 		break;
 	case POWER_SUPPLY_PROP_WCHG_IC_ENABLED:
@@ -968,18 +995,18 @@ static int oem_wireless_chg_is_writeable(struct power_supply *psy,
 static int oem_wireless_chg_request_irqs(struct oem_wchg_chip *chip)
 {
 	int rc = 0;
-/*
-	rc = request_irq(chip->wchg_int_irq, wchg_int_handler, IRQ_TYPE_EDGE_BOTH, "wchg_int", NULL);
-	if (rc < 0) {
-		pr_err("Unable to request wchg_det irq: %d\n", rc);
-		return -ENXIO;
+	if (!chip->wchg_icwrite_disable) {
+		rc = request_irq(chip->wchg_int_irq, wchg_int_handler, IRQ_TYPE_EDGE_BOTH, "wchg_int", NULL);
+		if (rc < 0) {
+			pr_err("Unable to request wchg_det irq: %d\n", rc);
+			return -ENXIO;
+		}
+		rc = enable_irq_wake(chip->wchg_int_irq);
+		if (rc < 0) {
+			pr_err("Unable to wchg_int irq wake: %d\n", rc);
+			return -ENXIO;
+		}
 	}
-	rc = enable_irq_wake(chip->wchg_int_irq);
-	if (rc < 0) {
-		pr_err("Unable to wchg_int irq wake: %d\n", rc);
-		return -ENXIO;
-	}
-*/
 	rc = request_irq(chip->wchg_det_irq, wchg_det_handler, IRQ_TYPE_EDGE_BOTH, "wchg_det", NULL);
 	if (rc < 0) {
 		pr_err("Unable to request wchg_det irq: %d\n", rc);
@@ -1027,14 +1054,15 @@ static int oem_wireless_chg_parse_dt(struct oem_wchg_chip *chip)
 		return rc;
 	}
 	gpio_request(chip->wchg_en, "wchg-en");
-/*
-	chip->wchg_int_n = of_get_named_gpio(node, "oem,wchg-int-n", 0);
-	if (chip->wchg_int_n < 0) {
-		pr_err("oem,wchg-int-n can't get.\n");
-		return -EINVAL;
+	chip->wchg_icwrite_disable = of_property_read_bool(node, "oem,wchg-icwrite-disable");
+	if (!chip->wchg_icwrite_disable) {
+		chip->wchg_int_n = of_get_named_gpio(node, "oem,wchg-int-n", 0);
+		if (chip->wchg_int_n < 0) {
+			pr_err("oem,wchg-int-n can't get.\n");
+			return -EINVAL;
+		}
+		chip->wchg_int_irq = gpio_to_irq(chip->wchg_int_n);
 	}
-	chip->wchg_int_irq = gpio_to_irq(chip->wchg_int_n);
-*/
 	chip->wchg_det_n = of_get_named_gpio(node, "oem,wchg-det-n", 0);
 	if (chip->wchg_det_n < 0) {
 		pr_err("oem,wchg-det-n can't get.\n");
@@ -1177,6 +1205,20 @@ static int oem_wireless_chg_parse_dt(struct oem_wchg_chip *chip)
 		chip->wchg_steble_msec = DEFAULT_WCHG_MSEC;
 	}
 
+	rc = of_property_read_u32(node, "oem,fv-max-uv",
+			&chip->fv_max_uv);
+	if (rc < 0) {
+		dev_err(chip->dev, "oem,fv-max-uv can't get.\n");
+		chip->fv_max_uv = DEFAULT_FV_MAX_UV;
+	}
+
+	rc = of_property_read_u32(node, "oem,wchg-fv-uv",
+			&chip->wchg_fv_uv);
+	if (rc < 0) {
+		dev_err(chip->dev, "oem,wchg-fv-uv can't get.\n");
+		chip->wchg_fv_uv = DEFAULT_FV_MAX_UV;
+	}
+
 	rc = of_property_read_u32(node, "oem,cc-cv-threshold-uv",
 			&chip->wchg_cccv_threshold);
 	if (rc < 0) {
@@ -1225,6 +1267,10 @@ static int oem_wireless_chg_parse_dt(struct oem_wchg_chip *chip)
 		}
 	}
 
+	chip->wchg_det_invert = of_property_read_bool(node, "oem,wchg-det-invert");
+	chip->wchg_check_temp_enable = of_property_read_bool(node, "oem,wchg-check-temp-enable");
+
+	if (chip->wchg_check_temp_enable) {
 	if (of_find_property(node, "oem,wchg-temp-thresh", &byte_len)) {
 		chip->wchg_temp_thresh = devm_kzalloc(chip->dev, byte_len,
 			GFP_KERNEL);
@@ -1285,6 +1331,7 @@ static int oem_wireless_chg_parse_dt(struct oem_wchg_chip *chip)
 	if (rc < 0) {
 		dev_err(chip->dev, "oem,wchg-rechg-temp can't get.\n");
 		chip->wchg_rechg_temp = DEFAULT_TEMP;
+	}
 	}
 
 	rc = of_property_read_u32(node, "oem,wchg-full-ua",
@@ -1403,6 +1450,12 @@ static int oem_wireless_chg_probe(struct platform_device *pdev)
 	pr_info("oem_wireless_chg probe success! \n");
 
 	if (is_wireless_present(chip)) {
+		chip->wchg_fv_voted = true;
+		if (!chip->fv_votable)
+			chip->fv_votable = find_votable("FV");
+		if (chip->fv_votable && chip->wchg_fv_uv)
+			vote(chip->fv_votable, OEM_DET_WCHG_VOTER,
+				true, chip->wchg_fv_uv);
 		pr_debug("When OFF charging starts wirelessly\n");
 		dcin_det_handler(chip);
 	}
