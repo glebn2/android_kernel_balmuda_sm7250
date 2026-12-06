@@ -263,7 +263,7 @@ int driver_deferred_probe_check_state(struct device *dev)
 {
 	if (initcalls_done) {
 		if (!deferred_probe_timeout) {
-			dev_WARN(dev, "deferred probe timeout, ignoring dependency");
+			dev_warn(dev, "deferred probe timeout, ignoring dependency\n");
 			return -ETIMEDOUT;
 		}
 		dev_warn(dev, "ignoring dependency for device, assuming no driver");
