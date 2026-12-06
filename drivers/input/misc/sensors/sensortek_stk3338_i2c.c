@@ -3696,7 +3696,8 @@ static int ps_als_probe(struct i2c_client *client, const struct i2c_device_id *i
 
 		/* 1 : interrupt mode/ 0 : polling mode */
 		if (result == 0) {
-			enable_irq(client->irq);
+			/* request_threaded_irq() enables IRQ; keep disabled until ps_enable_proc(1) */
+			disable_irq(client->irq);
 		} else {
 			SENSOR_ERR_LOG("request IRQ Failed==>result : %d", result);
 			SENSOR_ERR_LOG("client->irq        = 0x%x", client->irq);
