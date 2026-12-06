@@ -416,7 +416,7 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 	u8 val, mask, shift;
 	int pwm_size_idx, pwm_clk_idx, prediv_idx, clk_exp_idx;
 
-	dev_err(lpg->chip->dev, "%s src_sel = %d\n",__func__, lpg->src_sel);
+	dev_dbg(lpg->chip->dev, "%s src_sel = %d\n", __func__, lpg->src_sel);
 
 	if (lpg->src_sel == LUT_PATTERN)
 		return 0;
@@ -474,7 +474,7 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 		return rc;
 	}
 
-	dev_err(lpg->chip->dev, "%s Write LPG_PWM_VALUE_MSB = %d\n",__func__, val);
+	dev_dbg(lpg->chip->dev, "%s Write LPG_PWM_VALUE_MSB = %d\n", __func__, val);
 
 	val = lpg->pwm_config.pwm_value & LPG_PWM_VALUE_LSB_MASK;
 	rc = qpnp_lpg_write(lpg, REG_LPG_PWM_VALUE_LSB, val);
@@ -484,7 +484,7 @@ static int qpnp_lpg_set_pwm_config(struct qpnp_lpg_channel *lpg)
 		return rc;
 	}
 
-	dev_err(lpg->chip->dev, "%s Write LPG_PWM_VALUE_LSB = %d\n",__func__, val);
+	dev_dbg(lpg->chip->dev, "%s Write LPG_PWM_VALUE_LSB = %d\n", __func__, val);
 
 	val = LPG_PWM_VALUE_SYNC;
 	rc = qpnp_lpg_write(lpg, REG_LPG_PWM_SYNC, val);
