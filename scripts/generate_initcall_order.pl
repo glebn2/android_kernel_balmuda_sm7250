@@ -7,7 +7,6 @@
 
 use strict;
 use warnings;
-use IO::Handle;
 
 my $nm = $ENV{'LLVM_NM'} || "llvm-nm";
 my $ar = $ENV{'AR'}	 || "llvm-ar";
@@ -146,7 +145,7 @@ sub process_objects {
 			# save the child process pid and the file handle
 			$jobs->{$pid} = $fh;
 		} else {
-			STDOUT->autoflush(1);
+			$| = 1;
 			print "$index\n";
 			my $objpath = ($object =~ m#^/#) ? $object : "$objtree/$object";
 			find_initcalls($objpath);

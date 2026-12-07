@@ -114,7 +114,9 @@ modpost_link()
 		info LTO vmlinux.o
 	fi
 
-	${LD} ${KBUILD_LDFLAGS} -r -o ${1} $(lto_lds) ${objects}
+	local lto_lds_flag
+	lto_lds_flag=$(lto_lds)
+	${LD} ${KBUILD_LDFLAGS} -r -o ${1} ${lto_lds_flag} ${objects}
 }
 
 # If CONFIG_LTO_CLANG is selected, we postpone running recordmcount until
