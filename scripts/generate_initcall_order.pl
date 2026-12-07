@@ -148,7 +148,8 @@ sub process_objects {
 		} else {
 			STDOUT->autoflush(1);
 			print "$index\n";
-			find_initcalls("$objtree/$object");
+			my $objpath = ($object =~ m#^/#) ? $object : "$objtree/$object";
+			find_initcalls($objpath);
 			exit;
 		}
 
@@ -220,7 +221,7 @@ foreach my $index (sort { $a <=> $b } keys(%{$results})) {
 }
 
 if (!keys(%{$sections})) {
-	exit(0); # no initcalls...?
+	die "$0: no initcalls found in archives!\n";
 }
 
 ## print out a linker script that defines the order of initcalls for each
