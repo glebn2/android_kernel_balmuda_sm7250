@@ -615,6 +615,9 @@ int ili_sleep_handler(int mode)
 	case TP_SUSPEND:
 		ILI_INFO("TP suspend start\n");
 		ilits->tp_suspend = true;
+#ifdef KCTP_CUST
+		ili_ic_cancel_glove_apply();
+#endif /* KCTP_CUST */
 		ilits->power_status = false;
 		if (sense_stop) {
 			if (ili_ic_func_ctrl("sense", DISABLE) < 0)
@@ -637,6 +640,9 @@ int ili_sleep_handler(int mode)
 	case TP_DEEP_SLEEP:
 		ILI_INFO("TP deep suspend start\n");
 		ilits->tp_suspend = true;
+#ifdef KCTP_CUST
+		ili_ic_cancel_glove_apply();
+#endif /* KCTP_CUST */
 		ilits->power_status = false;
 		if (sense_stop) {
 			if (ili_ic_func_ctrl("sense", DISABLE) < 0)
@@ -670,6 +676,9 @@ int ili_sleep_handler(int mode)
 			ili_ic_func_ctrl("sense", 0x01);
 			if (ili_set_tp_data_len(DATA_FORMAT_DEMO, false, NULL) < 0)
 				ILI_ERR("Failed to set tp data length\n");
+#ifdef KCTP_CUST
+			ili_ic_schedule_glove_apply(500);
+#endif /* KCTP_CUST */
 		} else if (ilits->fw_upgrade_mode == UPGRADE_IRAM) {
 			if (ili_fw_upgrade_handler(NULL) < 0)
 				ILI_ERR("FW upgrade failed during resume\n");

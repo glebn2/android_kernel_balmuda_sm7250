@@ -586,6 +586,8 @@ static ssize_t kctp_charge_mode_store(struct device *dev, struct device_attribut
 	ret = ili_ic_func_ctrl("plug", ilits->kc_usb_plug_status);
 	if (ret < 0) {
 		ILI_ERR("Write plug in failed\n");
+	} else if (!ilits->tp_suspend && ilits->kc_glove_mode > 0) {
+		ili_ic_apply_glove_thresholds(ilits->kc_glove_mode);
 	}
 
 	mutex_unlock(&ilits->touch_mutex);
@@ -622,12 +624,48 @@ static ssize_t kctp_event_ctrl_store(struct device *dev, struct device_attribute
 }
 static DEVICE_ATTR_RW(kctp_event_ctrl);
 
+static ssize_t kctp_glove_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", ilits->kc_glove_mode);
+}
+
+static ssize_t kctp_glove_mode_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	int val, ret = 0;
+	bool esd_en;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret < 0 || val < 0 || val > KCTP_GLOVE_LEVEL_MAX)
+		return -EINVAL;
+
+	mutex_lock(&ilits->touch_mutex);
+	ili_ic_cancel_glove_apply();
+	ilits->kc_glove_mode = val;
+
+	if (!ilits->tp_suspend) {
+		esd_en = ilits->wq_esd_ctrl;
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, DISABLE);
+		ret = ili_ic_apply_glove_thresholds(val);
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, ENABLE);
+	} else {
+		ILI_INFO("glove_mode = %d deferred until resume\n", val);
+	}
+
+	mutex_unlock(&ilits->touch_mutex);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR(kctp_glove_mode, 0664, kctp_glove_mode_show, kctp_glove_mode_store);
+
 
 static struct attribute *ilitek_dev_syscomd_atts[] = {
 	&dev_attr_kctp_fw_version.attr,
 	&dev_attr_kctp_gesture_mode.attr,
 	&dev_attr_kctp_charge_mode.attr,
 	&dev_attr_kctp_event_ctrl.attr,
+	&dev_attr_kctp_glove_mode.attr,
 	NULL
 };
 

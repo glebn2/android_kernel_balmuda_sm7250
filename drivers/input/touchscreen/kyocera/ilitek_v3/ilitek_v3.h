@@ -1067,6 +1067,9 @@ struct ilitek_ts_data {
 	int kc_func_mode;
 	int kc_usb_plug_status;
 	int kc_event_ctrl;
+	int kc_glove_mode;
+	struct delayed_work kc_glove_work;
+	int kc_glove_retries;
 #endif /* KCTP_CUST */
 
 	int (*spi_write_then_read)(struct spi_device *spi, const void *txbuf,
@@ -1214,6 +1217,13 @@ extern int ili_ic_whole_reset(bool mcu, bool withflash);
 extern int ili_ic_code_reset(bool mcu);
 extern int ili_ic_func_ctrl(const char *name, int ctrl);
 extern void ili_ic_func_ctrl_reset(void);
+#ifdef KCTP_CUST
+#define KCTP_GLOVE_LEVEL_MAX		4
+extern int ili_ic_apply_glove_thresholds(int level);
+extern void ili_ic_glove_work_init(void);
+extern void ili_ic_schedule_glove_apply(unsigned int delay_ms);
+extern void ili_ic_cancel_glove_apply(void);
+#endif /* KCTP_CUST */
 extern void ili_ic_edge_palm_para_init(void);
 extern void ili_ic_send_edge_palm_para(void);
 extern int ili_ic_int_trigger_ctrl(bool pulse);

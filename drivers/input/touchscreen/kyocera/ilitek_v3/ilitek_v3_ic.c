@@ -492,6 +492,121 @@ out:
 	return ret;
 }
 
+#ifdef KCTP_CUST
+#define KCTP_GLOVE_RAM_BASE	0x023000
+
+/*
+ * Active touch detection thresholds in volatile ILI7807 DLM SRAM (0x023000..0x02300c).
+ * No flash writes are performed; TP reset naturally reverts to factory defaults.
+ * Level 0 matches factory PARA_BACKUP (0x1DD00+0x20) NONE-charge profile.
+ */
+static const u32 kctp_glove_presets[KCTP_GLOVE_LEVEL_MAX + 1][4] = {
+	/* 0: STOCK (340 / 80-110 / 300-175 / 110-150) */
+	{ 0x00000154, 0x006e0050, 0x00af012c, 0x0096006e },
+	/* 1: HIGH  (180 / 48-65  / 155-95  /  65-85)  */
+	{ 0x000000b4, 0x00410030, 0x005f009b, 0x00550041 },
+	/* 2: GLOVE (100 / 30-40  /  85-55  /  40-55)  */
+	{ 0x00000064, 0x0028001e, 0x00370055, 0x00370028 },
+	/* 3: ULTRA ( 60 / 20-26  /  52-34  /  26-36)  */
+	{ 0x0000003c, 0x001a0014, 0x00220034, 0x0024001a },
+	/* 4: MAX   ( 40 / 14-18  /  35-24  /  18-26)  */
+	{ 0x00000028, 0x0012000e, 0x00180023, 0x001a0012 },
+};
+
+int ili_ic_apply_glove_thresholds(int level)
+{
+	int i, ret = 0;
+	bool ice;
+
+	if (level < 0 || level > KCTP_GLOVE_LEVEL_MAX)
+		return -EINVAL;
+
+	ice = atomic_read(&ilits->ice_stat);
+	if (!ice) {
+		ret = ili_ice_mode_ctrl(ENABLE, ON);
+		if (ret < 0) {
+			ILI_ERR("glove_mode: enable ICE mode failed (%d)\n", ret);
+			return ret;
+		}
+	}
+
+	for (i = 0; i < 4; i++) {
+		ret = ili_ice_mode_write(KCTP_GLOVE_RAM_BASE + (i * 4),
+					 kctp_glove_presets[level][i], 4);
+		if (ret < 0) {
+			ILI_ERR("glove_mode: write SRAM 0x%06x failed (%d)\n",
+				KCTP_GLOVE_RAM_BASE + (i * 4), ret);
+			break;
+		}
+	}
+
+	if (!ice) {
+		if (ili_ice_mode_ctrl(DISABLE, ON) < 0)
+			ILI_ERR("glove_mode: disable ICE mode failed\n");
+	}
+
+	if (ret == 0)
+		ILI_INFO("glove_mode: applied level %d (thr=%u)\n",
+			 level, kctp_glove_presets[level][0]);
+
+	return ret;
+}
+
+static void kctp_glove_apply_work_fn(struct work_struct *work)
+{
+	bool esd_en;
+	u32 cur = 0;
+	int ret;
+
+	mutex_lock(&ilits->touch_mutex);
+	if (!ilits->tp_suspend && ilits->kc_glove_mode > 0) {
+		esd_en = ilits->wq_esd_ctrl;
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, DISABLE);
+
+		/* Wait until ILI7807 post-reset SRAM init finishes (0x023000 != 0/0xFFFFFFFF) */
+		ret = ili_ice_mode_ctrl(ENABLE, ON);
+		if (ret == 0) {
+			ili_ice_mode_read(KCTP_GLOVE_RAM_BASE, &cur, sizeof(u32));
+			ili_ice_mode_ctrl(DISABLE, ON);
+		}
+		if ((ret < 0 || cur == 0 || cur == 0xffffffff) && ilits->kc_glove_retries < 4) {
+			ilits->kc_glove_retries++;
+			ILI_INFO("glove_mode: IC SRAM not ready (cur=0x%08x), retry %d\n",
+				 cur, ilits->kc_glove_retries);
+			mod_delayed_work(system_wq, &ilits->kc_glove_work, msecs_to_jiffies(150));
+		} else {
+			ilits->kc_glove_retries = 0;
+			ili_ic_apply_glove_thresholds(ilits->kc_glove_mode);
+		}
+
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, ENABLE);
+	}
+	mutex_unlock(&ilits->touch_mutex);
+}
+
+void ili_ic_glove_work_init(void)
+{
+	ilits->kc_glove_retries = 0;
+	INIT_DELAYED_WORK(&ilits->kc_glove_work, kctp_glove_apply_work_fn);
+}
+
+void ili_ic_schedule_glove_apply(unsigned int delay_ms)
+{
+	if (ilits->kc_glove_mode > 0) {
+		ilits->kc_glove_retries = 0;
+		mod_delayed_work(system_wq, &ilits->kc_glove_work,
+				 msecs_to_jiffies(delay_ms));
+	}
+}
+
+void ili_ic_cancel_glove_apply(void)
+{
+	cancel_delayed_work(&ilits->kc_glove_work);
+}
+#endif /* KCTP_CUST */
+
 void ili_ic_func_ctrl_reset(void)
 {
 	int i = 0;
@@ -506,6 +621,14 @@ void ili_ic_func_ctrl_reset(void)
 				ILI_ERR("reset ic func ctrl %s failed\n", func_ctrl[i].name);
 		}
 	}
+#ifdef KCTP_CUST
+	/*
+	 * On MIZUKI04, dsi_panel_power_on toggles TP reset GPIO ~15ms AFTER
+	 * kctp_ilitek_plat_late_resume(order=3), reloading PARA_BACKUP into
+	 * 0x023000. Defer SRAM threshold write by 250ms so it runs after IC boot.
+	 */
+	ili_ic_schedule_glove_apply(500);
+#endif /* KCTP_CUST */
 }
 
 int ili_ic_code_reset(bool mcu)
