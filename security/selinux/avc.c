@@ -23,6 +23,7 @@
 #include <linux/skbuff.h>
 #include <linux/percpu.h>
 #include <linux/list.h>
+#include <linux/hash.h>
 #include <net/sock.h>
 #include <linux/un.h>
 #include <net/af_unix.h>
@@ -34,7 +35,7 @@
 #include "avc_ss.h"
 #include "classmap.h"
 
-#define AVC_CACHE_SLOTS			512
+#define AVC_CACHE_SLOTS			4096
 #define AVC_DEF_CACHE_THRESHOLD		4096
 #define AVC_CACHE_RECLAIM		16
 
@@ -126,7 +127,7 @@ static struct kmem_cache *avc_xperms_cachep;
 
 static inline int avc_hash(u32 ssid, u32 tsid, u16 tclass)
 {
-	return (ssid ^ (tsid<<2) ^ (tclass<<4)) & (AVC_CACHE_SLOTS - 1);
+	return hash_32(ssid ^ (tsid << 2) ^ (tclass << 4), ilog2(AVC_CACHE_SLOTS));
 }
 
 /**
