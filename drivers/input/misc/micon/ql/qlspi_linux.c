@@ -2497,31 +2497,30 @@ int qlspi_check_for_gpio_if_low(void)
 	volatile int ret = 0;
 
 	unsigned long timeout;
+	int spins = 0;
 
     QLSPI_LOG("start");
 
-	//spin_lock_irq(&gpio_irq_lock);
-	//is_spi_intr = 0;
-	//spin_unlock_irq(&gpio_irq_lock);
-
 	timeout = jiffies + msecs_to_jiffies(1000);
-#if 1
 	do {
 		/* While it is checking for gpio to go low,
 		 * if interrupt get generated again, break the loop and come out */
-		//printk(KERN_ALERT "ql_spi 1\n");
-		if (time_after(jiffies, timeout)){
+		if (time_after(jiffies, timeout)) {
 			QLSPI_LOG("end [timeout]");
 			return -1;
 		}
-		//printk(KERN_ALERT "ql_spi 2\n");
-		if (is_spi_intr) {
+		if (is_spi_intr)
 			break;
-		}
-		//printk(KERN_ALERT "ql_spi 3\n");
 		ret = gpio_get_value(spi_priv->irq_gpio);
+		if (ret != 0) {
+			if (spins < 8) {
+				spins++;
+				cpu_relax();
+			} else {
+				usleep_range(50, 100);
+			}
+		}
 	} while (ret != 0);
-#endif
 #ifdef CONFIG_PSEUDO_SALEAE_LOG
 	record_pseudo_INT_log(TYPE_S3toAP, GPIO_LOW);
 #endif /*CONFIG_PSEUDO_SALEAE_LOG*/
