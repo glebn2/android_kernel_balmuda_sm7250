@@ -435,6 +435,7 @@ static int ilitek_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *
 	ilits->kc_usb_plug_status = KTP_CHARGE_MODE_NONE;
 	ilits->kc_event_ctrl = DISABLE;
 	ilits->kc_glove_mode = 0;
+	ilits->kc_glove_level = KCTP_GLOVE_LEVEL_DEFAULT;
 	ili_ic_glove_work_init();
 	ILI_INFO("kc_usb_plug_status %d\n", ilits->kc_usb_plug_status);
 	ILI_INFO("kc_event_ctrl %d\n", ilits->kc_event_ctrl);

@@ -631,26 +631,28 @@ static ssize_t kctp_glove_mode_show(struct device *dev, struct device_attribute 
 
 static ssize_t kctp_glove_mode_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
-	int val, ret = 0;
+	int val, target, ret = 0;
 	bool esd_en;
 
 	ret = kstrtoint(buf, 10, &val);
-	if (ret < 0 || val < 0 || val > KCTP_GLOVE_LEVEL_MAX)
+	if (ret < 0 || (val != 0 && val != 1))
 		return -EINVAL;
 
 	mutex_lock(&ilits->touch_mutex);
 	ili_ic_cancel_glove_apply();
 	ilits->kc_glove_mode = val;
+	target = val ? ilits->kc_glove_level : 0;
 
 	if (!ilits->tp_suspend) {
 		esd_en = ilits->wq_esd_ctrl;
 		if (esd_en)
 			ili_wq_ctrl(WQ_ESD, DISABLE);
-		ret = ili_ic_apply_glove_thresholds(val);
+		ret = ili_ic_apply_glove_thresholds(target);
 		if (esd_en)
 			ili_wq_ctrl(WQ_ESD, ENABLE);
 	} else {
-		ILI_INFO("glove_mode = %d deferred until resume\n", val);
+		ILI_INFO("glove_mode = %d (level=%d) deferred until resume\n",
+			 val, ilits->kc_glove_level);
 	}
 
 	mutex_unlock(&ilits->touch_mutex);
@@ -659,6 +661,42 @@ static ssize_t kctp_glove_mode_store(struct device *dev, struct device_attribute
 }
 static DEVICE_ATTR(kctp_glove_mode, 0664, kctp_glove_mode_show, kctp_glove_mode_store);
 
+static ssize_t kctp_glove_level_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return snprintf(buf, PAGE_SIZE, "%d\n", ilits->kc_glove_level);
+}
+
+static ssize_t kctp_glove_level_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	int val, ret = 0;
+	bool esd_en;
+
+	ret = kstrtoint(buf, 10, &val);
+	if (ret < 0 || val < KCTP_GLOVE_LEVEL_MIN || val > KCTP_GLOVE_LEVEL_MAX)
+		return -EINVAL;
+
+	mutex_lock(&ilits->touch_mutex);
+	ilits->kc_glove_level = val;
+
+	if (!ilits->tp_suspend && ilits->kc_glove_mode > 0) {
+		ili_ic_cancel_glove_apply();
+		esd_en = ilits->wq_esd_ctrl;
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, DISABLE);
+		ret = ili_ic_apply_glove_thresholds(val);
+		if (esd_en)
+			ili_wq_ctrl(WQ_ESD, ENABLE);
+	} else {
+		ILI_INFO("glove_level = %d stored (mode=%d, suspend=%d)\n",
+			 val, ilits->kc_glove_mode, ilits->tp_suspend);
+	}
+
+	mutex_unlock(&ilits->touch_mutex);
+
+	return ret < 0 ? ret : count;
+}
+static DEVICE_ATTR(kctp_glove_level, 0664, kctp_glove_level_show, kctp_glove_level_store);
+
 
 static struct attribute *ilitek_dev_syscomd_atts[] = {
 	&dev_attr_kctp_fw_version.attr,
@@ -666,6 +704,7 @@ static struct attribute *ilitek_dev_syscomd_atts[] = {
 	&dev_attr_kctp_charge_mode.attr,
 	&dev_attr_kctp_event_ctrl.attr,
 	&dev_attr_kctp_glove_mode.attr,
+	&dev_attr_kctp_glove_level.attr,
 	NULL
 };
 

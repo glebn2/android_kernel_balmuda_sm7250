@@ -1068,6 +1068,7 @@ struct ilitek_ts_data {
 	int kc_usb_plug_status;
 	int kc_event_ctrl;
 	int kc_glove_mode;
+	int kc_glove_level;
 	struct delayed_work kc_glove_work;
 	int kc_glove_retries;
 #endif /* KCTP_CUST */
@@ -1218,7 +1219,9 @@ extern int ili_ic_code_reset(bool mcu);
 extern int ili_ic_func_ctrl(const char *name, int ctrl);
 extern void ili_ic_func_ctrl_reset(void);
 #ifdef KCTP_CUST
+#define KCTP_GLOVE_LEVEL_MIN		1
 #define KCTP_GLOVE_LEVEL_MAX		4
+#define KCTP_GLOVE_LEVEL_DEFAULT	2
 extern int ili_ic_apply_glove_thresholds(int level);
 extern void ili_ic_glove_work_init(void);
 extern void ili_ic_schedule_glove_apply(unsigned int delay_ms);

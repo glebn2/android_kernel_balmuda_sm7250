@@ -577,7 +577,7 @@ static void kctp_glove_apply_work_fn(struct work_struct *work)
 			mod_delayed_work(system_wq, &ilits->kc_glove_work, msecs_to_jiffies(150));
 		} else {
 			ilits->kc_glove_retries = 0;
-			ili_ic_apply_glove_thresholds(ilits->kc_glove_mode);
+			ili_ic_apply_glove_thresholds(ilits->kc_glove_level);
 		}
 
 		if (esd_en)
