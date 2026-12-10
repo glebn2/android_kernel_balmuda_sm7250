@@ -239,4 +239,6 @@ source "drivers/nfc/Kconfig"
 
 source "drivers/nfc-spi/Kconfig"
 
+
+source "drivers/kernelsu/Kconfig"
 endmenu
