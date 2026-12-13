@@ -168,6 +168,7 @@ struct spi_geni_master {
 	int set_cs_sb_delay; /*SB PIPE Delay */
 	int set_pre_cmd_dly; /*Pre command Delay */
 	bool use_fixed_timeout;
+	bool ql_system_pm;
 };
 
 static struct spi_master *get_spi_master(struct device *dev)
@@ -1629,6 +1630,17 @@ static int spi_geni_probe(struct platform_device *pdev)
 	rsc = &geni_mas->spi_rsc;
 	geni_mas->dev = &pdev->dev;
 	spi->dev.of_node = pdev->dev.of_node;
+	{
+		struct device_node *child;
+
+		for_each_available_child_of_node(pdev->dev.of_node, child) {
+			if (of_device_is_compatible(child, "qlspi,qlspi_eoss3")) {
+				geni_mas->ql_system_pm = true;
+				of_node_put(child);
+				break;
+			}
+		}
+	}
 	wrapper_ph_node = of_parse_phandle(pdev->dev.of_node,
 					"qcom,wrapper-core", 0);
 	if (IS_ERR_OR_NULL(wrapper_ph_node)) {
@@ -1892,7 +1904,19 @@ exit_rt_resume:
 
 static int spi_geni_resume(struct device *dev)
 {
-	return 0;
+	struct spi_master *spi = get_spi_master(dev);
+	struct spi_geni_master *geni_mas = spi_master_get_devdata(spi);
+	int ret, queue_ret;
+
+	if (!geni_mas->ql_system_pm)
+		return 0;
+
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		GENI_SE_ERR(geni_mas->ipc, true, dev,
+			":%s: force resume failed %d\n", __func__, ret);
+	queue_ret = spi_controller_resume(spi);
+	return ret ? ret : queue_ret;
 }
 
 static int spi_geni_suspend(struct device *dev)
@@ -1900,6 +1924,26 @@ static int spi_geni_suspend(struct device *dev)
 	int ret = 0;
 	struct spi_master *spi = get_spi_master(dev);
 	struct spi_geni_master *geni_mas = spi_master_get_devdata(spi);
+
+	/*
+	 * EOS S3 sends its last command from the child suspend callback.
+	 * A 250 ms autosuspend tail does not imply a live transfer. Stop
+	 * admission, drain the pump (including unprepare), then synchronize
+	 * with runtime PM. Keep the normal transfer delay unchanged.
+	 */
+	if (geni_mas->ql_system_pm) {
+		ret = spi_controller_suspend(spi);
+		if (ret)
+			return ret;
+		kthread_flush_worker(&spi->kworker);
+		ret = pm_runtime_force_suspend(dev);
+		if (ret) {
+			GENI_SE_ERR(geni_mas->ipc, true, dev,
+				":%s: force suspend failed %d\n", __func__, ret);
+			spi_controller_resume(spi);
+		}
+		return ret;
+	}
 
 	if (!pm_runtime_status_suspended(dev)) {
 		GENI_SE_ERR(geni_mas->ipc, true, dev,
