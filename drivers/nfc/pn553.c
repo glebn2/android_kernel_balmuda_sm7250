@@ -203,10 +203,26 @@ static void pn544_disable_irq(struct pn544_dev *pn544_dev)
 
 }
 
+static void pn544_enable_irq(struct pn544_dev *pn544_dev)
+{
+    unsigned long flags;
+    if ( KCDEBUG ) pr_info("%s start  \n", __func__ );
+
+    spin_lock_irqsave(&pn544_dev->irq_enabled_lock, flags);
+    if (!pn544_dev->irq_enabled) {
+        pn544_dev->irq_enabled = true;
+        enable_irq(pn544_dev->client->irq);
+    }
+    spin_unlock_irqrestore(&pn544_dev->irq_enabled_lock, flags);
+
+    if ( KCDEBUG ) pr_info("%s End \n", __func__ );
+}
+
 static int pn544_dev_release(struct inode *inode, struct file *filp) {
 
     if ( KCDEBUG ) pr_info("%s start  \n", __func__ );
 
+    pn544_disable_irq(pn544_dev);
     pn544_dev->state_flags &= ~(P544_FLAG_NFC_VEN_RESET|P544_FLAG_NFC_ON|P544_FLAG_FW_DNLD);
     set_force_reset(false);
     if (pn544_dev->firm_gpio)
@@ -277,22 +293,18 @@ ssize_t pn544_dev_read(struct file *filp, char __user *buf,
 
         while (1) {
             if ( KCDEBUG ) pr_info("%s enable_irq() \n", __func__ );
-            pn544_dev->irq_enabled = true;
-            enable_irq(pn544_dev->client->irq);
-            if ( KCDEBUG ) pr_info("%s enable_irq_wake() \n", __func__ );
-            enable_irq_wake(pn544_dev->client->irq);
+            pn544_enable_irq(pn544_dev);
             ret = wait_event_interruptible(
                     pn544_dev->read_wq,
                     !pn544_dev->irq_enabled);
 
-//            pn544_disable_irq(pn544_dev);
+            if ( KCDEBUG ) pr_info("%s pn544_disable_irq() \n", __func__ );
+            pn544_disable_irq(pn544_dev);
 
             if (ret){
                 if ( KCDEBUG ) pr_info("%s : *1 \n", __func__ );
                 goto fail;
             }
-            pr_info("%s pn544_disable_irq() \n", __func__ );            
-            pn544_disable_irq(pn544_dev);
             
             if(pn544_dev->state_flags & P544_FLAG_NFC_VEN_RESET) {
                 pr_warning("%s: releasing read  \n", __func__);
@@ -3183,9 +3195,7 @@ static void check_hw_info(void) {
              * Wait for read interrupt
              * If spurious interrupt is received retry again
              * */
-            pn544_dev->irq_enabled = true;
-            enable_irq(pn544_dev->client->irq);
-//            enable_irq_wake(pn544_dev->client->irq);
+            pn544_enable_irq(pn544_dev);
             ret = wait_event_interruptible(
                     pn544_dev->read_wq,
                     !pn544_dev->irq_enabled);
