@@ -43,13 +43,24 @@
 #define TRILED_NUM_MAX			3
 
 #define PWM_PERIOD_DEFAULT_NS		1000000
-#define TRILED_LUT_MAX_ENTRIES		16
+#define TRILED_BREATH_ENTRIES		16
+#define TRILED_LUT_MAX_ENTRIES		QPNP_LPG_LUT_MAX_SLOTS
 #define TRILED_BREATH_STEP_MS		65
 #define TRILED_BREATH_PAUSE_LO		6
 #define TRILED_BREATH_PAUSE_HI		2
+#define TRILED_STOCK_STEP_MS		41
+#define TRILED_STOCK_ENTRIES		47
 
-static const u8 triled_breath_curve[TRILED_LUT_MAX_ENTRIES] = {
+static const u8 triled_breath_curve[TRILED_BREATH_ENTRIES] = {
 	0, 1, 3, 6, 11, 18, 27, 38, 50, 63, 75, 85, 92, 97, 99, 100,
+};
+
+/* Stock Kyocera/BALMUDA Phone notification fade (MIZUKI04 DT / pwm-qti-lpg fade1) */
+static const u16 triled_stock_curve[TRILED_STOCK_ENTRIES] = {
+	120, 120, 120, 120, 118, 116, 114, 112, 110, 108, 106, 104, 102, 100,
+	 98,  96,  94,  92,  90,  88,  86,  84,  82,  80,  78,  75,  72,  69,
+	 66,  63,  60,  57,  54,  50,  46,  42,  38,  34,  30,  26,  22,  18,
+	 15,  12,   9,   5,   2,
 };
 
 struct pwm_setting {
@@ -85,6 +96,8 @@ struct qpnp_led_dev {
 	u32			lut_pause_lo_ms;
 	u32			lut_pause_hi_ms;
 	u16			lut_ramp_step_ms;
+	bool			lut_toggle;
+	bool			lut_raw;
 };
 
 struct qpnp_tri_led_chip {
@@ -270,8 +283,12 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 		if (len == 0 || len > TRILED_LUT_MAX_ENTRIES)
 			len = 0;
 		for (i = 0; i < len; i++) {
-			u32 pct = min_t(u32, led->lut_duty_pcts[i], 100);
-			pat[i] = (pct * QPNP_LPG_LUT_MAX_VAL + 50) / 100;
+			if (led->lut_raw) {
+				pat[i] = min_t(u32, led->lut_duty_pcts[i], QPNP_LPG_LUT_MAX_VAL);
+			} else {
+				u32 pct = min_t(u32, led->lut_duty_pcts[i], 100);
+				pat[i] = (pct * QPNP_LPG_LUT_MAX_VAL + 50) / 100;
+			}
 			if (pat[i] > 0)
 				any_nonzero = true;
 		}
@@ -280,15 +297,17 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 		} else {
 			step_ms = led->lut_ramp_step_ms ? led->lut_ramp_step_ms : 50;
 			lp.lo_idx = led->lut_start_idx;
-			if ((u32)lp.lo_idx + len > QPNP_LPG_LUT_MAX_SLOTS)
-				lp.lo_idx = (led->id * 8) % (QPNP_LPG_LUT_MAX_SLOTS - len);
+			if ((u32)lp.lo_idx + len > QPNP_LPG_LUT_MAX_SLOTS) {
+				u32 slack = QPNP_LPG_LUT_MAX_SLOTS - len;
+				lp.lo_idx = slack ? (u8)((led->id * 8) % slack) : 0;
+			}
 			lp.hi_idx = lp.lo_idx + len - 1;
 			lp.step_ms = (u16)min_t(u32, step_ms, 0xffff);
 			lp.pause_lo_count = (u8)min_t(u32, led->lut_pause_lo_ms / step_ms, 255);
 			lp.pause_hi_count = (u8)min_t(u32, led->lut_pause_hi_ms / step_ms, 255);
 			lp.ramp_dir_low_to_hi = true;
 			lp.pattern_repeat = true;
-			lp.toggle = true;
+			lp.toggle = led->lut_toggle;
 			lp.pattern = pat;
 			lp.pattern_length = len;
 			rc = qpnp_lpg_set_custom_lut(led->pwm_dev, &lp);
@@ -297,7 +316,7 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 			duty_ns = period_ns;
 		}
 	} else if (led->led_setting.breath) {
-		u32 pat[TRILED_LUT_MAX_ENTRIES];
+		u32 pat[TRILED_BREATH_ENTRIES];
 		struct qpnp_lpg_lut_params lp = {};
 		u32 i, level = brightness;
 
@@ -308,15 +327,15 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 		} else {
 			if (level > LED_FULL)
 				level = LED_FULL;
-			for (i = 0; i < TRILED_LUT_MAX_ENTRIES; i++) {
+			for (i = 0; i < TRILED_BREATH_ENTRIES; i++) {
 				pat[i] = ((u32)triled_breath_curve[i] * level *
 					  QPNP_LPG_LUT_MAX_VAL + (100 * LED_FULL / 2)) /
 					 (100 * LED_FULL);
 			}
-			if (pat[TRILED_LUT_MAX_ENTRIES - 1] == 0)
-				pat[TRILED_LUT_MAX_ENTRIES - 1] = 1;
-			lp.lo_idx = led->id * TRILED_LUT_MAX_ENTRIES;
-			lp.hi_idx = lp.lo_idx + TRILED_LUT_MAX_ENTRIES - 1;
+			if (pat[TRILED_BREATH_ENTRIES - 1] == 0)
+				pat[TRILED_BREATH_ENTRIES - 1] = 1;
+			lp.lo_idx = led->id * TRILED_BREATH_ENTRIES;
+			lp.hi_idx = lp.lo_idx + TRILED_BREATH_ENTRIES - 1;
 			lp.step_ms = TRILED_BREATH_STEP_MS;
 			lp.pause_lo_count = TRILED_BREATH_PAUSE_LO;
 			lp.pause_hi_count = TRILED_BREATH_PAUSE_HI;
@@ -324,7 +343,7 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 			lp.pattern_repeat = true;
 			lp.toggle = true;
 			lp.pattern = pat;
-			lp.pattern_length = TRILED_LUT_MAX_ENTRIES;
+			lp.pattern_length = TRILED_BREATH_ENTRIES;
 			rc = qpnp_lpg_set_custom_lut(led->pwm_dev, &lp);
 			if (rc < 0)
 				return rc;
@@ -668,6 +687,8 @@ static ssize_t duty_pcts_store(struct device *dev, struct device_attribute *attr
 	mutex_lock(&led->lock);
 	memcpy(led->lut_duty_pcts, vals, n * sizeof(u32));
 	led->lut_duty_len = n;
+	led->lut_raw = false;
+	led->lut_toggle = true;
 	mutex_unlock(&led->lock);
 out:
 	kfree(dup);
@@ -882,6 +903,8 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 		u32 seen_pat[TRILED_NUM_MAX][TRILED_LUT_MAX_ENTRIES];
 		u32 seen_len[TRILED_NUM_MAX];
 		u32 seen_peak[TRILED_NUM_MAX];
+		bool seen_raw[TRILED_NUM_MAX];
+		bool seen_toggle[TRILED_NUM_MAX];
 		u8 seen_lo[TRILED_NUM_MAX];
 		int num_seen = 0;
 		u32 max_pause = 0;
@@ -899,20 +922,28 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 			    led->lut_duty_len <= TRILED_LUT_MAX_ENTRIES) {
 				len = led->lut_duty_len;
 				for (j = 0; j < len; j++) {
-					u32 pct = min_t(u32, led->lut_duty_pcts[j], 100);
-					if (pct > peak)
-						peak = pct;
+					u32 v = led->lut_raw ?
+						min_t(u32, led->lut_duty_pcts[j], QPNP_LPG_LUT_MAX_VAL) :
+						min_t(u32, led->lut_duty_pcts[j], 100);
+					if (v > peak)
+						peak = v;
 				}
 				if (peak > 0) {
+					u32 peak_pct = led->lut_raw ?
+						((peak * 100 + QPNP_LPG_LUT_MAX_VAL / 2) / QPNP_LPG_LUT_MAX_VAL) :
+						peak;
 					u32 orig_step = led->lut_ramp_step_ms ?
 							led->lut_ramp_step_ms : 50;
+					u32 passes = led->lut_toggle ? 2 : 1;
 					u32 orig_on = led->lut_pause_hi_ms +
-						      orig_step * len * 2;
+						      orig_step * len * passes;
 					u32 orig_off = led->lut_pause_lo_ms;
 
 					max_pause = max3(max_pause, orig_on, orig_off);
 					for (s = 0; s < num_seen; s++) {
 						if (seen_len[s] == len &&
+						    seen_raw[s] == led->lut_raw &&
+						    seen_toggle[s] == led->lut_toggle &&
 						    !memcmp(seen_pat[s],
 							    led->lut_duty_pcts,
 							    len * sizeof(u32))) {
@@ -925,7 +956,9 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 						       led->lut_duty_pcts,
 						       len * sizeof(u32));
 						seen_len[num_seen] = len;
-						seen_peak[num_seen] = peak;
+						seen_peak[num_seen] = peak_pct;
+						seen_raw[num_seen] = led->lut_raw;
+						seen_toggle[num_seen] = led->lut_toggle;
 						num_seen++;
 					}
 				}
@@ -956,6 +989,8 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 				u32 saved_phi = led->lut_pause_hi_ms;
 				u32 saved_d0 = led->lut_duty_pcts[0];
 				u32 saved_d1 = led->lut_duty_pcts[1];
+				bool saved_toggle = led->lut_toggle;
+				bool saved_raw = led->lut_raw;
 
 				if (len > 0 && len <= TRILED_LUT_MAX_ENTRIES) {
 					if (!compact) {
@@ -965,16 +1000,22 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 						int matched = -1;
 
 						for (j = 0; j < len; j++) {
-							u32 pct = min_t(u32, led->lut_duty_pcts[j], 100);
-							if (pct > peak)
-								peak = pct;
+							u32 v = saved_raw ?
+								min_t(u32, led->lut_duty_pcts[j], QPNP_LPG_LUT_MAX_VAL) :
+								min_t(u32, led->lut_duty_pcts[j], 100);
+							if (v > peak)
+								peak = v;
 						}
 						if (peak > 0) {
+							u32 peak_pct = saved_raw ?
+								((peak * 100 + QPNP_LPG_LUT_MAX_VAL / 2) / QPNP_LPG_LUT_MAX_VAL) :
+								peak;
 							u32 orig_step = saved_step ? saved_step : 50;
-							u32 orig_on = saved_phi + orig_step * len * 2;
+							u32 passes = saved_toggle ? 2 : 1;
+							u32 orig_on = saved_phi + orig_step * len * passes;
 
 							for (s = 0; s < num_seen; s++) {
-								if (seen_peak[s] == peak) {
+								if (seen_peak[s] == peak_pct) {
 									matched = s;
 									break;
 								}
@@ -984,14 +1025,16 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 							} else if ((u32)next_lo + 2 <= QPNP_LPG_LUT_MAX_SLOTS &&
 								   num_seen < TRILED_NUM_MAX) {
 								led->lut_start_idx = next_lo;
-								seen_peak[num_seen] = peak;
+								seen_peak[num_seen] = peak_pct;
 								seen_lo[num_seen] = next_lo;
 								num_seen++;
 								next_lo += 2;
 							}
 							led->lut_duty_len = 2;
 							led->lut_duty_pcts[0] = 0;
-							led->lut_duty_pcts[1] = peak;
+							led->lut_duty_pcts[1] = peak_pct;
+							led->lut_raw = false;
+							led->lut_toggle = true;
 							led->lut_ramp_step_ms = compact_step;
 							led->lut_pause_hi_ms =
 								(orig_on > compact_step * 4) ?
@@ -1007,6 +1050,8 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 				led->lut_pause_hi_ms = saved_phi;
 				led->lut_duty_pcts[0] = saved_d0;
 				led->lut_duty_pcts[1] = saved_d1;
+				led->lut_toggle = saved_toggle;
+				led->lut_raw = saved_raw;
 				if (lrc < 0) {
 					rc = lrc;
 					mutex_unlock(&led->lock);
@@ -1044,6 +1089,58 @@ unlock:
 	return (rc < 0) ? rc : count;
 }
 
+static ssize_t ramp_toggle_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", led->lut_toggle ? 1 : 0);
+}
+
+static ssize_t ramp_toggle_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	bool val;
+	int rc = kstrtobool(buf, &val);
+	if (rc < 0)
+		return rc;
+	mutex_lock(&led->lock);
+	led->lut_toggle = val;
+	mutex_unlock(&led->lock);
+	return count;
+}
+
+static ssize_t stock_pattern_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct qpnp_led_dev *led = container_of(dev_get_drvdata(dev),
+						struct qpnp_led_dev, cdev);
+	u32 i, scale;
+	int rc = kstrtou32(buf, 10, &scale);
+	if (rc < 0)
+		return rc;
+	if (scale > 400)
+		return -EINVAL;
+	mutex_lock(&led->lock);
+	for (i = 0; i < TRILED_STOCK_ENTRIES; i++)
+		led->lut_duty_pcts[i] = min_t(u32,
+			(triled_stock_curve[i] * scale + 50) / 100,
+			QPNP_LPG_LUT_MAX_VAL);
+	led->lut_duty_len = TRILED_STOCK_ENTRIES;
+	led->lut_start_idx = 0;
+	led->lut_ramp_step_ms = TRILED_STOCK_STEP_MS;
+	led->lut_pause_lo_ms = 0;
+	led->lut_pause_hi_ms = 0;
+	led->lut_toggle = false;
+	led->lut_raw = true;
+	mutex_unlock(&led->lock);
+	return count;
+}
+
 static DEVICE_ATTR_RW(rgb_blink);
 static DEVICE_ATTR_RW(breath);
 static DEVICE_ATTR_RW(blink);
@@ -1052,6 +1149,8 @@ static DEVICE_ATTR_RW(duty_pcts);
 static DEVICE_ATTR_RW(pause_lo);
 static DEVICE_ATTR_RW(pause_hi);
 static DEVICE_ATTR_RW(ramp_step_ms);
+static DEVICE_ATTR_RW(ramp_toggle);
+static DEVICE_ATTR_WO(stock_pattern);
 static const struct attribute *breath_attrs[] = {
 	&dev_attr_breath.attr,
 	&dev_attr_blink.attr,
@@ -1060,6 +1159,8 @@ static const struct attribute *breath_attrs[] = {
 	&dev_attr_pause_lo.attr,
 	&dev_attr_pause_hi.attr,
 	&dev_attr_ramp_step_ms.attr,
+	&dev_attr_ramp_toggle.attr,
+	&dev_attr_stock_pattern.attr,
 	NULL
 };
 
@@ -1091,6 +1192,8 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 		led->cdev.brightness = LED_OFF;
 		led->lut_start_idx = led->id * 8;
 		led->lut_ramp_step_ms = 50;
+		led->lut_toggle = true;
+		led->lut_raw = false;
 
 		if (rgb_en[i]) {
 			rc = qpnp_tri_led_set_brightness(&chip->leds[i].cdev, LED_FULL);
