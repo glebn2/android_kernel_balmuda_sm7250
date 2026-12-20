@@ -32,6 +32,24 @@
 
 #include <soc/qcom/oem_fact.h>
 
+/*
+ * Type-C LPD (Liquid Presence Detection) sleep/storm policy:
+ *   0 = stock (RID wake IRQ + 60 s RTC alarm for both wet and dry cycles)
+ *   1 = smart (default: no Type-C RID wake IRQ, non-waking backoff for dry
+ *              floating/glitch cycles, short-circuit SBU + single crude toggle,
+ *              VBUS guard before SOURCE_ONLY; wet path unchanged)
+ *   2 = off   (disable Type-C LPD entirely, equivalent to qcom,lpd-disable)
+ */
+enum {
+	SMB5_LPD_MODE_STOCK = 0,
+	SMB5_LPD_MODE_SMART = 1,
+	SMB5_LPD_MODE_OFF   = 2,
+};
+
+static int lpd_mode = SMB5_LPD_MODE_SMART;
+module_param(lpd_mode, int, 0444);
+MODULE_PARM_DESC(lpd_mode, "Type-C LPD policy: 0=stock, 1=smart (default), 2=off");
+
 static struct smb_params smb5_pmi632_params = {
 	.fcc			= {
 		.name   = "fast charge current",
@@ -496,10 +514,19 @@ static int smb5_parse_dt_misc(struct smb5 *chip, struct device_node *node)
 	chg->lpd_disabled = chg->lpd_disabled ||
 			of_property_read_bool(node, "qcom,lpd-disable");
 
-	if( w_kcfactsp_mode != 0 ){
-	    chg->lpd_disabled = true;
+	if (w_kcfactsp_mode != 0)
+		chg->lpd_disabled = true;
+
+	if (lpd_mode < SMB5_LPD_MODE_STOCK || lpd_mode > SMB5_LPD_MODE_OFF) {
+		pr_warn("%s: invalid lpd_mode=%d, falling back to smart\n",
+			__func__, lpd_mode);
+		lpd_mode = SMB5_LPD_MODE_SMART;
 	}
-	pr_info("%s chg->lpd-disable=D'%d", __func__, chg->lpd_disabled);
+	if (lpd_mode == SMB5_LPD_MODE_OFF)
+		chg->lpd_disabled = true;
+	chg->lpd_smart = !chg->lpd_disabled && (lpd_mode == SMB5_LPD_MODE_SMART);
+	pr_info("%s chg->lpd-disable=D'%d lpd_mode=%d lpd_smart=%d\n",
+		__func__, chg->lpd_disabled, lpd_mode, chg->lpd_smart);
 
 	rc = of_property_read_u32(node, "qcom,wd-bark-time-secs",
 					&chip->dt.wd_bark_time);
@@ -2488,6 +2515,7 @@ static int smb5_configure_typec(struct smb_charger *chg)
 			"Couldn't configure Type-C interrupts rc=%d\n", rc);
 		return rc;
 	}
+	chg->lpd_water_irq_masked = false;
 
 	/* enable try.snk and clear force sink for DRP mode */
 	rc = smblib_masked_write(chg, TYPE_C_MODE_CFG_REG,
@@ -3627,8 +3655,14 @@ static int smb5_request_interrupt(struct smb5 *chip,
 
 	smb5_irqs[irq_index].irq = irq;
 	smb5_irqs[irq_index].irq_data = irq_data;
-	if (smb5_irqs[irq_index].wake)
-		enable_irq_wake(irq);
+	smb5_irqs[irq_index].wake_enabled = false;
+	if (smb5_irqs[irq_index].wake &&
+	    !(irq_index == TYPEC_OR_RID_DETECTION_CHANGE_IRQ &&
+	      chg->connector_type == POWER_SUPPLY_CONNECTOR_TYPEC &&
+	      (chg->lpd_smart || chg->lpd_disabled))) {
+		if (!enable_irq_wake(irq))
+			smb5_irqs[irq_index].wake_enabled = true;
+	}
 
 	return rc;
 }
@@ -3663,8 +3697,10 @@ static void smb5_free_interrupts(struct smb_charger *chg)
 
 	for (i = 0; i < ARRAY_SIZE(smb5_irqs); i++) {
 		if (smb5_irqs[i].irq > 0) {
-			if (smb5_irqs[i].wake)
+			if (smb5_irqs[i].wake_enabled) {
 				disable_irq_wake(smb5_irqs[i].irq);
+				smb5_irqs[i].wake_enabled = false;
+			}
 
 			devm_free_irq(chg->dev, smb5_irqs[i].irq,
 						smb5_irqs[i].irq_data);
@@ -4081,6 +4117,19 @@ static void smb5_shutdown(struct platform_device *pdev)
 	smblib_hvdcp_exit_config(chg);
 }
 
+#ifdef CONFIG_PM_SLEEP
+static void smb5_sleep_complete(struct device *dev)
+{
+	struct smb5 *chip = dev_get_drvdata(dev);
+
+	smblib_lpd_resume_check(&chip->chg);
+}
+
+static const struct dev_pm_ops smb5_pm_ops = {
+	.complete = smb5_sleep_complete,
+};
+#endif
+
 static const struct of_device_id match_table[] = {
 	{ .compatible = "qcom,qpnp-smb5", },
 	{ },
@@ -4090,6 +4139,9 @@ static struct platform_driver smb5_driver = {
 	.driver		= {
 		.name		= "qcom,qpnp-smb5",
 		.of_match_table	= match_table,
+#ifdef CONFIG_PM_SLEEP
+		.pm		= &smb5_pm_ops,
+#endif
 	},
 	.probe		= smb5_probe,
 	.remove		= smb5_remove,

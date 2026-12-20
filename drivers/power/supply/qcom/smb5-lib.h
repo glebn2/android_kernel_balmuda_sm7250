@@ -309,6 +309,7 @@ struct smb_irq_info {
 	struct smb_irq_data		*irq_data;
 	int				irq;
 	bool				enabled;
+	bool				wake_enabled;
 };
 
 static const unsigned int smblib_extcon_cable[] = {
@@ -521,6 +522,7 @@ struct smb_charger {
 	struct delayed_work	bb_removal_work;
 	struct delayed_work	lpd_ra_open_work;
 	struct delayed_work	lpd_detach_work;
+	struct delayed_work	lpd_floating_work;
 	struct delayed_work	thermal_regulation_work;
 	struct delayed_work	usbov_dbc_work;
 	struct delayed_work	pr_swap_detach_work;
@@ -597,8 +599,18 @@ struct smb_charger {
 	int			charger_temp_max;
 	int			smb_temp_max;
 	u8			typec_try_mode;
+	struct mutex		lpd_lock;
 	enum lpd_stage		lpd_stage;
 	bool			lpd_disabled;
+	bool			lpd_smart;
+	bool			lpd_water_irq_masked;
+	bool			lpd_unmask_valid;
+	u8			lpd_dry_count;
+	u8			lpd_glitch_count;
+	u8			lpd_retry_count;
+	ktime_t			lpd_glitch_time;
+	ktime_t			lpd_unmask_time;
+	ktime_t			lpd_floating_until;
 	enum lpd_reason		lpd_reason;
 	bool			fcc_stepper_enable;
 	int			die_temp;
@@ -914,6 +926,7 @@ int smblib_read_iio_channel(struct smb_charger *chg, struct iio_channel *chan,
 							int div, int *data);
 int smblib_configure_hvdcp_apsd(struct smb_charger *chg, bool enable);
 int smblib_icl_override(struct smb_charger *chg, enum icl_override_mode mode);
+void smblib_lpd_resume_check(struct smb_charger *chg);
 enum alarmtimer_restart smblib_lpd_recheck_timer(struct alarm *alarm,
 				ktime_t time);
 int smblib_toggle_smb_en(struct smb_charger *chg, int toggle);

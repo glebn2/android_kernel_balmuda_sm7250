@@ -3725,6 +3725,109 @@ cleanup:
 	return ret;
 }
 
+#define OEM_SBU_READ_COUNT	20
+/*
+ * Smart SBU moisture probe: disables crude sensors once for the burst,
+ * short-circuits on the first valid dry sample (logically identical to AND
+ * across all 20 samples), and distinguishes IIO/SPMI errors from a dry port.
+ *
+ * Returns:
+ *   1 : moisture confirmed (all OEM_SBU_READ_COUNT samples below r_thr)
+ *   0 : dry port (valid reading at or above r_thr, or no SBU IIO channel)
+ *  <0 : SPMI/IIO error (inconclusive)
+ */
+static int smblib_lpd_probe_sbu(struct smb_charger *chg, int r_thr,
+				bool sample_delay)
+{
+	int i, r_sbu1, r_sbu2, rc, ret = 1;
+
+	if (!chg->iio.sbux_chan)
+		return 0;
+
+	rc = smblib_masked_write(chg, TYPE_C_CRUDE_SENSOR_CFG_REG,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT, 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't disable crude sensor rc=%d\n", rc);
+		return rc;
+	}
+
+	for (i = 0; i < OEM_SBU_READ_COUNT; i++) {
+		if (sample_delay)
+			usleep_range(1500, 1510);
+
+		rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, SEL_SBU1_ISRC_VAL);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't select SBU1 rc=%d\n", rc);
+			ret = rc;
+			break;
+		}
+
+		rc = iio_read_channel_processed(chg->iio.sbux_chan, &r_sbu1);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't read SBU1 rc=%d\n", rc);
+			ret = rc;
+			break;
+		}
+
+		if (r_sbu1 < r_thr) {
+			pr_debug("%s count:%d sbu1=%d (low)\n",
+				 __func__, i, r_sbu1);
+			rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, 0);
+			if (rc < 0) {
+				smblib_err(chg, "Couldn't clear SBU isrc rc=%d\n",
+					   rc);
+				ret = rc;
+				break;
+			}
+			continue;
+		}
+
+		rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, SEL_SBU2_ISRC_VAL);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't select SBU2 rc=%d\n", rc);
+			ret = rc;
+			break;
+		}
+
+		rc = iio_read_channel_processed(chg->iio.sbux_chan, &r_sbu2);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't read SBU2 rc=%d\n", rc);
+			ret = rc;
+			break;
+		}
+
+		if (r_sbu2 < r_thr) {
+			pr_debug("%s count:%d sbu2=%d (low)\n",
+				 __func__, i, r_sbu2);
+			rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, 0);
+			if (rc < 0) {
+				smblib_err(chg, "Couldn't clear SBU isrc rc=%d\n",
+					   rc);
+				ret = rc;
+				break;
+			}
+			continue;
+		}
+
+		pr_debug("%s count:%d dry (sbu1=%d sbu2=%d)\n",
+			 __func__, i, r_sbu1, r_sbu2);
+		ret = 0;
+		break;
+	}
+
+	rc = smblib_write(chg, TYPE_C_SBU_CFG_REG, 0);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't disable SBU isrc rc=%d\n", rc);
+
+	rc = smblib_masked_write(chg, TYPE_C_CRUDE_SENSOR_CFG_REG,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT,
+			EN_SRC_CRUDE_SENSOR_BIT | EN_SNK_CRUDE_SENSOR_BIT);
+	if (rc < 0)
+		smblib_err(chg, "Couldn't enable crude sensor rc=%d\n", rc);
+
+	return ret;
+}
+
 int smblib_get_prop_charger_temp(struct smb_charger *chg,
 				 union power_supply_propval *val)
 {
@@ -3827,7 +3930,9 @@ static int smblib_get_prop_dfp_mode(struct smb_charger *chg)
 	int rc;
 	u8 stat;
 
-	if (chg->lpd_stage == LPD_STAGE_COMMIT)
+	if (READ_ONCE(chg->lpd_stage) == LPD_STAGE_COMMIT &&
+	    !(chg->lpd_smart &&
+	      READ_ONCE(chg->lpd_reason) == LPD_FLOATING_CABLE))
 		return POWER_SUPPLY_TYPEC_NONE;
 
 	rc = smblib_read(chg, TYPE_C_SRC_STATUS_REG, &stat);
@@ -6037,8 +6142,9 @@ enum alarmtimer_restart smblib_lpd_recheck_timer(struct alarm *alarm,
 				pval.intval, rc);
 			return ALARMTIMER_NORESTART;
 		}
-		chg->moisture_present = false;
-		power_supply_changed(chg->usb_psy);
+		WRITE_ONCE(chg->moisture_present, false);
+		if (chg->usb_psy)
+			power_supply_changed(chg->usb_psy);
 	} else {
 		rc = smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
 					TYPEC_WATER_DETECTION_INT_EN_BIT,
@@ -6048,23 +6154,23 @@ enum alarmtimer_restart smblib_lpd_recheck_timer(struct alarm *alarm,
 					rc);
 			return ALARMTIMER_NORESTART;
 		}
+		WRITE_ONCE(chg->lpd_water_irq_masked, false);
 	}
 
-	chg->lpd_stage = LPD_STAGE_NONE;
-	chg->lpd_reason = LPD_NONE;
+	WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+	WRITE_ONCE(chg->lpd_reason, LPD_NONE);
 
 	return ALARMTIMER_NORESTART;
 }
 
 #define RSBU_K_300K_UV	3000000
-#define OEM_SBU_READ_COUNT	20
 static bool smblib_src_lpd(struct smb_charger *chg)
 {
 	union power_supply_propval pval;
 	bool lpd_flag = false;
 	bool oem_lpd = true;
 	u8 stat;
-	int rc;
+	int rc, sbu_rc;
 	int i = 0;
 
 	if (chg->lpd_disabled)
@@ -6079,12 +6185,18 @@ static bool smblib_src_lpd(struct smb_charger *chg)
 
 	switch (stat & DETECTED_SNK_TYPE_MASK) {
 	case SRC_DEBUG_ACCESS_BIT:
-		for (i = 0; i < OEM_SBU_READ_COUNT; i++) {
-			oem_lpd = oem_lpd & smblib_rsbux_low(chg, RSBU_K_300K_UV);
-			pr_debug("%s count:%d, oem_lpd:%d\n", __func__, i, oem_lpd);
+		if (chg->lpd_smart) {
+			sbu_rc = smblib_lpd_probe_sbu(chg, RSBU_K_300K_UV, false);
+			if (sbu_rc > 0)
+				lpd_flag = true;
+		} else {
+			for (i = 0; i < OEM_SBU_READ_COUNT; i++) {
+				oem_lpd = oem_lpd & smblib_rsbux_low(chg, RSBU_K_300K_UV);
+				pr_debug("%s count:%d, oem_lpd:%d\n", __func__, i, oem_lpd);
+			}
+			if (oem_lpd)
+				lpd_flag = true;
 		}
-		if (oem_lpd)
-			lpd_flag = true;
 		break;
 	case SRC_RD_RA_VCONN_BIT:
 	case SRC_RD_OPEN_BIT:
@@ -6094,20 +6206,28 @@ static bool smblib_src_lpd(struct smb_charger *chg)
 	}
 
 	if (lpd_flag) {
-		chg->lpd_stage = LPD_STAGE_COMMIT;
+		mutex_lock(&chg->lpd_lock);
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_COMMIT);
 		pval.intval = POWER_SUPPLY_TYPEC_PR_SINK;
 		rc = smblib_set_prop_typec_power_role(chg, &pval);
 		if (rc < 0)
 			smblib_err(chg, "Couldn't write 0x%02x to TYPE_C_INTRPT_ENB_SOFTWARE_CTRL rc=%d\n",
 				pval.intval, rc);
-		chg->lpd_reason = LPD_MOISTURE_DETECTED;
-		chg->moisture_present =  true;
+		WRITE_ONCE(chg->lpd_reason, LPD_MOISTURE_DETECTED);
+		WRITE_ONCE(chg->moisture_present, true);
+		chg->lpd_dry_count = 0;
+		chg->lpd_glitch_count = 0;
+		chg->lpd_retry_count = 0;
+		chg->lpd_unmask_valid = false;
+		mutex_unlock(&chg->lpd_lock);
 		vote(chg->usb_icl_votable, LPD_VOTER, true, 0);
 		alarm_start_relative(&chg->lpd_recheck_timer,
 						ms_to_ktime(60000));
-		power_supply_changed(chg->usb_psy);
+		if (chg->usb_psy)
+			power_supply_changed(chg->usb_psy);
 	} else {
-		chg->lpd_reason = LPD_NONE;
+		if (READ_ONCE(chg->lpd_reason) != LPD_MOISTURE_DETECTED)
+			WRITE_ONCE(chg->lpd_reason, LPD_NONE);
 		chg->typec_mode = smblib_get_prop_typec_mode(chg);
 	}
 
@@ -6534,16 +6654,73 @@ static int smblib_lpd_launch_ra_open_work(struct smb_charger *chg)
 		return rc;
 	}
 
+	/*
+	 * In smart mode do not arm a 300 ms awake hold on dry RID edges or
+	 * when CC attach / VBUS error is already asserted.
+	 */
+	if (chg->lpd_smart &&
+	    (!(stat & TYPEC_WATER_DETECTION_STATUS_BIT) ||
+	     (stat & (CC_ATTACHED_BIT | TYPEC_VBUS_ERROR_STATUS_BIT))))
+		return stat;
+
+	mutex_lock(&chg->lpd_lock);
 	if (!(stat & TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT)
 			&& chg->lpd_stage == LPD_STAGE_NONE) {
-		chg->lpd_stage = LPD_STAGE_FLOAT;
-		cancel_delayed_work_sync(&chg->lpd_ra_open_work);
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_FLOAT);
 		vote(chg->awake_votable, LPD_VOTER, true, 0);
-		schedule_delayed_work(&chg->lpd_ra_open_work,
-						msecs_to_jiffies(300));
+		mod_delayed_work(system_wq, &chg->lpd_ra_open_work,
+					msecs_to_jiffies(300));
 	}
+	mutex_unlock(&chg->lpd_lock);
 
 	return stat;
+}
+
+void smblib_lpd_resume_check(struct smb_charger *chg)
+{
+	union power_supply_propval usb;
+	enum lpd_stage stage;
+	u8 s;
+
+	if (!chg->lpd_smart || chg->lpd_disabled ||
+	    chg->connector_type != POWER_SUPPLY_CONNECTOR_TYPEC)
+		return;
+
+	stage = READ_ONCE(chg->lpd_stage);
+
+	/*
+	 * If in non-waking FLOATING backoff and the backoff window already
+	 * elapsed in boottime while suspended, re-enable water IRQ now that
+	 * the system is awake; otherwise stay silent with zero SPMI I/O.
+	 */
+	if (stage == LPD_STAGE_COMMIT &&
+	    READ_ONCE(chg->lpd_reason) == LPD_FLOATING_CABLE) {
+		if (ktime_after(ktime_get_boottime(),
+				READ_ONCE(chg->lpd_floating_until)))
+			mod_delayed_work(system_wq, &chg->lpd_floating_work, 0);
+		return;
+	}
+
+	/*
+	 * RID wake is disabled during suspend, and qpnpint_irq_unmask clears
+	 * the interrupt latch on resume. Replay a pending WATER level once
+	 * the system wakes if the port is idle and not in active MOISTURE
+	 * mitigation. Never probe into live VBUS/CC.
+	 */
+	if (stage != LPD_STAGE_NONE ||
+	    READ_ONCE(chg->moisture_present) ||
+	    READ_ONCE(chg->pr_swap_in_progress) ||
+	    READ_ONCE(chg->pd_hard_reset) ||
+	    READ_ONCE(chg->sink_src_mode) != UNATTACHED_MODE ||
+	    READ_ONCE(chg->typec_mode) != POWER_SUPPLY_TYPEC_NONE)
+		return;
+
+	if (!smblib_read(chg, TYPE_C_MISC_STATUS_REG, &s) &&
+	    (s & TYPEC_WATER_DETECTION_STATUS_BIT) &&
+	    !(s & (CC_ATTACHED_BIT | TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT |
+		   TYPEC_VBUS_ERROR_STATUS_BIT)) &&
+	    !smblib_get_prop_usb_present(chg, &usb) && !usb.intval)
+		smblib_lpd_launch_ra_open_work(chg);
 }
 
 irqreturn_t typec_or_rid_detection_change_irq_handler(int irq, void *data)
@@ -6601,7 +6778,9 @@ irqreturn_t typec_or_rid_detection_change_irq_handler(int irq, void *data)
 	    READ_ONCE(chg->sink_src_mode) == UNATTACHED_MODE &&
 	    READ_ONCE(chg->typec_mode) == POWER_SUPPLY_TYPEC_NONE &&
 	    READ_ONCE(chg->power_role) == POWER_SUPPLY_TYPEC_PR_DUAL &&
-	    (stage == LPD_STAGE_NONE || stage == LPD_STAGE_FLOAT) &&
+	    (stage == LPD_STAGE_NONE || stage == LPD_STAGE_FLOAT ||
+	     (stage == LPD_STAGE_COMMIT &&
+	      READ_ONCE(chg->lpd_reason) == LPD_FLOATING_CABLE)) &&
 	    !READ_ONCE(chg->moisture_present) && !READ_ONCE(chg->pd_active) &&
 	    !READ_ONCE(chg->early_usb_attach) &&
 	    !READ_ONCE(chg->pr_lock_in_progress) &&
@@ -6648,12 +6827,38 @@ irqreturn_t typec_state_change_irq_handler(int irq, void *data)
 
 static void smblib_lpd_clear_ra_open_work(struct smb_charger *chg)
 {
+	int rc;
+
 	if (chg->lpd_disabled)
 		return;
 
+	/* Drain any stale detach timer before marking FLOAT_CANCEL */
 	cancel_delayed_work_sync(&chg->lpd_detach_work);
-	chg->lpd_stage = LPD_STAGE_FLOAT_CANCEL;
+
+	mutex_lock(&chg->lpd_lock);
+	chg->lpd_dry_count = 0;
+	chg->lpd_glitch_count = 0;
+	chg->lpd_retry_count = 0;
+	chg->lpd_unmask_valid = false;
+	if (chg->lpd_reason != LPD_MOISTURE_DETECTED) {
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_FLOAT_CANCEL);
+		WRITE_ONCE(chg->lpd_reason, LPD_NONE);
+		if (chg->lpd_water_irq_masked) {
+			rc = smblib_masked_write(chg,
+					TYPE_C_INTERRUPT_EN_CFG_2_REG,
+					TYPEC_WATER_DETECTION_INT_EN_BIT,
+					TYPEC_WATER_DETECTION_INT_EN_BIT);
+			if (rc < 0)
+				smblib_err(chg, "Couldn't re-enable water IRQ on attach rc=%d\n",
+					   rc);
+			else
+				chg->lpd_water_irq_masked = false;
+		}
+	}
+	mutex_unlock(&chg->lpd_lock);
+
 	cancel_delayed_work_sync(&chg->lpd_ra_open_work);
+	cancel_delayed_work_sync(&chg->lpd_floating_work);
 	vote(chg->awake_votable, LPD_VOTER, false, 0);
 }
 
@@ -6770,7 +6975,10 @@ irqreturn_t typec_attach_detach_irq_handler(int irq, void *data)
 
 		mutex_unlock(&chg->typec_lock);
 
-		if (chg->lpd_stage == LPD_STAGE_FLOAT_CANCEL)
+		if (READ_ONCE(chg->lpd_stage) == LPD_STAGE_FLOAT_CANCEL ||
+		    (chg->lpd_smart &&
+		     READ_ONCE(chg->lpd_stage) == LPD_STAGE_COMMIT &&
+		     READ_ONCE(chg->lpd_reason) == LPD_FLOATING_CABLE))
 			schedule_delayed_work(&chg->lpd_detach_work,
 					msecs_to_jiffies(1000));
 
@@ -8051,39 +8259,190 @@ out:
 	chg->jeita_configured = JEITA_CFG_FAILURE;
 }
 
+#define LPD_GLITCH_WINDOW_MS	15000
+#define LPD_GLITCH_THRESHOLD	3
+#define LPD_QUIET_RESET_MS	120000
+#define LPD_MAX_RETRIES		3
+
+static const unsigned int lpd_floating_backoff_ms[] = {
+	60000,		/* 1st consecutive dry/glitch cycle: 1 min */
+	300000,		/* 2nd consecutive:                  5 min */
+	900000,		/* 3rd consecutive:                 15 min */
+	1800000,	/* 4th+ consecutive:                30 min */
+};
+
+/* Must be called with chg->lpd_lock held */
+static int smblib_lpd_enter_floating_locked(struct smb_charger *chg,
+					    bool restore_drp)
+{
+	union power_supply_propval pval;
+	unsigned int idx, delay_ms;
+	ktime_t now;
+	int rc;
+
+	/* Mask water detection IRQ before returning to DRP */
+	rc = smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
+				 TYPEC_WATER_DETECTION_INT_EN_BIT, 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't mask water detection IRQ rc=%d\n",
+			   rc);
+		return rc;
+	}
+	chg->lpd_water_irq_masked = true;
+
+	if (restore_drp) {
+		pval.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
+		rc = smblib_set_prop_typec_power_role(chg, &pval);
+		if (rc < 0) {
+			smblib_err(chg, "Couldn't restore DRP mode rc=%d\n",
+				   rc);
+			return rc;
+		}
+	}
+
+	now = ktime_get_boottime();
+	if (chg->lpd_unmask_valid &&
+	    ktime_after(now, ktime_add_ms(chg->lpd_unmask_time,
+					  LPD_QUIET_RESET_MS)))
+		chg->lpd_dry_count = 0;
+
+	if (chg->lpd_dry_count < U8_MAX)
+		chg->lpd_dry_count++;
+
+	idx = min_t(unsigned int, chg->lpd_dry_count - 1,
+		    ARRAY_SIZE(lpd_floating_backoff_ms) - 1);
+	delay_ms = lpd_floating_backoff_ms[idx];
+
+	WRITE_ONCE(chg->lpd_floating_until, ktime_add_ms(now, delay_ms));
+	WRITE_ONCE(chg->lpd_stage, LPD_STAGE_COMMIT);
+	WRITE_ONCE(chg->lpd_reason, LPD_FLOATING_CABLE);
+	mod_delayed_work(system_wq, &chg->lpd_floating_work,
+			 msecs_to_jiffies(delay_ms));
+	smblib_dbg(chg, PR_MISC,
+		   "LPD floating backoff #%u: recheck in %u ms (non-waking)\n",
+		   chg->lpd_dry_count, delay_ms);
+	return 0;
+}
+
+static void smblib_lpd_floating_work(struct work_struct *work)
+{
+	struct smb_charger *chg = container_of(work, struct smb_charger,
+						lpd_floating_work.work);
+	int rc;
+
+	mutex_lock(&chg->lpd_lock);
+	if (chg->lpd_disabled || !chg->lpd_smart ||
+	    chg->lpd_stage != LPD_STAGE_COMMIT ||
+	    chg->lpd_reason != LPD_FLOATING_CABLE)
+		goto unlock;
+
+	if (chg->pr_swap_in_progress || chg->pd_hard_reset) {
+		schedule_delayed_work(&chg->lpd_floating_work,
+				      msecs_to_jiffies(5000));
+		goto unlock;
+	}
+
+	rc = smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
+				 TYPEC_WATER_DETECTION_INT_EN_BIT,
+				 TYPEC_WATER_DETECTION_INT_EN_BIT);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't re-enable water IRQ rc=%d, retrying\n",
+			   rc);
+		schedule_delayed_work(&chg->lpd_floating_work,
+				      msecs_to_jiffies(5000));
+		goto unlock;
+	}
+
+	chg->lpd_water_irq_masked = false;
+	chg->lpd_unmask_time = ktime_get_boottime();
+	chg->lpd_unmask_valid = true;
+	WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+	WRITE_ONCE(chg->lpd_reason, LPD_NONE);
+unlock:
+	mutex_unlock(&chg->lpd_lock);
+}
+
 static void smblib_lpd_ra_open_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 							lpd_ra_open_work.work);
 	union power_supply_propval pval;
 	u8 stat;
-	int rc;
+	int rc, sbu_rc;
 	bool oem_lpd = true;
+	bool switched_to_src = false;
+	bool notify_moisture = false;
+	ktime_t now;
 	int i = 0;
 
+	mutex_lock(&chg->lpd_lock);
+
 	if (chg->pr_swap_in_progress || chg->pd_hard_reset) {
-		chg->lpd_stage = LPD_STAGE_NONE;
-		goto out;
+		chg->lpd_retry_count = 0;
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+		goto unlock_out;
 	}
 
 	if (chg->lpd_stage != LPD_STAGE_FLOAT)
-		goto out;
+		goto unlock_out;
 
 	rc = smblib_read(chg, TYPE_C_MISC_STATUS_REG, &stat);
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't read TYPE_C_MISC_STATUS_REG rc=%d\n",
 			rc);
-		goto out;
+		if (chg->lpd_smart)
+			goto retry_probe;
+		goto unlock_out;
 	}
 
 	/* quit if moisture status is gone or in attached state */
-	if (!(stat & TYPEC_WATER_DETECTION_STATUS_BIT)
-			|| (stat & TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT)) {
-		chg->lpd_stage = LPD_STAGE_NONE;
-		goto out;
+	if (stat & TYPEC_TCCDEBOUNCE_DONE_STATUS_BIT) {
+		chg->lpd_retry_count = 0;
+		chg->lpd_glitch_count = 0;
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+		goto unlock_out;
 	}
 
-	chg->lpd_stage = LPD_STAGE_COMMIT;
+	if (!(stat & TYPEC_WATER_DETECTION_STATUS_BIT)) {
+		chg->lpd_retry_count = 0;
+		if (chg->lpd_smart &&
+		    !(stat & (CC_ATTACHED_BIT | TYPEC_VBUS_ERROR_STATUS_BIT)) &&
+		    !smblib_get_prop_usb_present(chg, &pval) && !pval.intval) {
+			now = ktime_get_boottime();
+			if (!chg->lpd_glitch_count ||
+			    ktime_after(now,
+					ktime_add_ms(chg->lpd_glitch_time,
+						     LPD_GLITCH_WINDOW_MS))) {
+				chg->lpd_glitch_count = 1;
+				chg->lpd_glitch_time = now;
+			} else {
+				chg->lpd_glitch_count++;
+			}
+			if (chg->lpd_glitch_count >= LPD_GLITCH_THRESHOLD) {
+				chg->lpd_glitch_count = 0;
+				if (smblib_lpd_enter_floating_locked(chg, false) < 0)
+					WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+				goto unlock_out;
+			}
+		}
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+		goto unlock_out;
+	}
+
+	/*
+	 * VBUS can precede CC attach. Do not force SOURCE_ONLY mode into a
+	 * live cable that arrived during the 300 ms debounce.
+	 */
+	if (chg->lpd_smart &&
+	    ((stat & (CC_ATTACHED_BIT | TYPEC_VBUS_ERROR_STATUS_BIT)) ||
+	     smblib_get_prop_usb_present(chg, &pval) < 0 || pval.intval)) {
+		chg->lpd_retry_count = 0;
+		chg->lpd_glitch_count = 0;
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+		goto unlock_out;
+	}
+
+	WRITE_ONCE(chg->lpd_stage, LPD_STAGE_COMMIT);
 
 	/* Enable source only mode */
 	pval.intval = POWER_SUPPLY_TYPEC_PR_SOURCE;
@@ -8091,17 +8450,25 @@ static void smblib_lpd_ra_open_work(struct work_struct *work)
 	if (rc < 0) {
 		smblib_err(chg, "Couldn't set typec source only mode rc=%d\n",
 					rc);
-		goto out;
+		if (chg->lpd_smart)
+			goto retry_probe;
+		goto unlock_out;
+	}
+	switched_to_src = true;
+
+	if (chg->lpd_smart) {
+		sbu_rc = smblib_lpd_probe_sbu(chg, RSBU_K_300K_UV, true);
+		if (sbu_rc < 0)
+			goto retry_probe;
+		oem_lpd = (sbu_rc > 0);
+	} else {
+		for (i = 0; i < OEM_SBU_READ_COUNT; i++) {
+			usleep_range(1500, 1510);
+			oem_lpd = oem_lpd & smblib_rsbux_low(chg, RSBU_K_300K_UV);
+			pr_debug("%s count:%d, oem_lpd:%d\n", __func__, i, oem_lpd);
+		}
 	}
 
-	/* Wait 1.5ms to get SBUx ready */
-	//usleep_range(1500, 1510);
-
-	for (i = 0; i < OEM_SBU_READ_COUNT; i++) {
-		usleep_range(1500, 1510);
-		oem_lpd = oem_lpd & smblib_rsbux_low(chg, RSBU_K_300K_UV);
-		pr_debug("%s count:%d, oem_lpd:%d\n", __func__, i, oem_lpd);
-	}
 	if (oem_lpd) {
 		/* Moisture detected, enable sink only mode */
 		pval.intval = POWER_SUPPLY_TYPEC_PR_SINK;
@@ -8109,24 +8476,36 @@ static void smblib_lpd_ra_open_work(struct work_struct *work)
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't set typec sink only rc=%d\n",
 				rc);
-			goto out;
+			if (chg->lpd_smart)
+				goto retry_probe;
+			goto unlock_out;
 		}
+		switched_to_src = false;
 
-		chg->lpd_reason = LPD_MOISTURE_DETECTED;
-		chg->moisture_present =  true;
-		vote(chg->usb_icl_votable, LPD_VOTER, true, 0);
-		/* Publish the moisture change after sampling, like src_lpd. */
-		if (chg->usb_psy)
-			power_supply_changed(chg->usb_psy);
+		WRITE_ONCE(chg->lpd_reason, LPD_MOISTURE_DETECTED);
+		WRITE_ONCE(chg->moisture_present, true);
+		chg->lpd_dry_count = 0;
+		chg->lpd_glitch_count = 0;
+		chg->lpd_retry_count = 0;
+		chg->lpd_unmask_valid = false;
+		notify_moisture = true;
+	} else if (chg->lpd_smart) {
+		chg->lpd_glitch_count = 0;
+		rc = smblib_lpd_enter_floating_locked(chg, true);
+		if (rc < 0)
+			goto retry_probe;
+		chg->lpd_retry_count = 0;
+		switched_to_src = false;
 	} else {
-		/* Floating cable, disable water detection irq temporarily */
+		/* Floating cable (stock mode), mask water IRQ for 60 s RTC */
 		rc = smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
 					TYPEC_WATER_DETECTION_INT_EN_BIT, 0);
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't set TYPE_C_INTERRUPT_EN_CFG_2_REG rc=%d\n",
 					rc);
-			goto out;
+			goto unlock_out;
 		}
+		chg->lpd_water_irq_masked = true;
 
 		/* restore DRP mode */
 		pval.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
@@ -8134,15 +8513,49 @@ static void smblib_lpd_ra_open_work(struct work_struct *work)
 		if (rc < 0) {
 			smblib_err(chg, "Couldn't write 0x%02x to TYPE_C_INTRPT_ENB_SOFTWARE_CTRL rc=%d\n",
 				pval.intval, rc);
-			goto out;
+			goto unlock_out;
 		}
+		switched_to_src = false;
 
-		chg->lpd_reason = LPD_FLOATING_CABLE;
+		WRITE_ONCE(chg->lpd_reason, LPD_FLOATING_CABLE);
+		alarm_start_relative(&chg->lpd_recheck_timer,
+				     ms_to_ktime(60000));
 	}
+	goto unlock_out;
 
-	/* recheck in 60 seconds */
-	alarm_start_relative(&chg->lpd_recheck_timer, ms_to_ktime(60000));
-out:
+retry_probe:
+	if (switched_to_src) {
+		pval.intval = POWER_SUPPLY_TYPEC_PR_DUAL;
+		smblib_set_prop_typec_power_role(chg, &pval);
+	}
+	if (chg->lpd_water_irq_masked &&
+	    chg->lpd_reason != LPD_FLOATING_CABLE) {
+		if (!smblib_masked_write(chg, TYPE_C_INTERRUPT_EN_CFG_2_REG,
+					 TYPEC_WATER_DETECTION_INT_EN_BIT,
+					 TYPEC_WATER_DETECTION_INT_EN_BIT))
+			chg->lpd_water_irq_masked = false;
+	}
+	if (chg->lpd_retry_count < LPD_MAX_RETRIES) {
+		chg->lpd_retry_count++;
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_FLOAT);
+		schedule_delayed_work(&chg->lpd_ra_open_work,
+				      msecs_to_jiffies(500));
+	} else {
+		smblib_err(chg, "LPD probe retries exhausted, resetting stage\n");
+		chg->lpd_retry_count = 0;
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+	}
+unlock_out:
+	mutex_unlock(&chg->lpd_lock);
+	if (notify_moisture) {
+		vote(chg->usb_icl_votable, LPD_VOTER, true, 0);
+		/* Publish the moisture change after sampling, like src_lpd. */
+		if (chg->usb_psy)
+			power_supply_changed(chg->usb_psy);
+		/* Keep stock 60 s waking RTC recheck for confirmed moisture */
+		alarm_start_relative(&chg->lpd_recheck_timer,
+				     ms_to_ktime(60000));
+	}
 	vote(chg->awake_votable, LPD_VOTER, false, 0);
 }
 
@@ -8150,9 +8563,33 @@ static void smblib_lpd_detach_work(struct work_struct *work)
 {
 	struct smb_charger *chg = container_of(work, struct smb_charger,
 							lpd_detach_work.work);
+	int rc;
 
-	if (chg->lpd_stage == LPD_STAGE_FLOAT_CANCEL)
-		chg->lpd_stage = LPD_STAGE_NONE;
+	mutex_lock(&chg->lpd_lock);
+	if (chg->lpd_stage == LPD_STAGE_FLOAT_CANCEL ||
+	    (chg->lpd_smart &&
+	     chg->lpd_stage == LPD_STAGE_COMMIT &&
+	     chg->lpd_reason == LPD_FLOATING_CABLE)) {
+		WRITE_ONCE(chg->lpd_stage, LPD_STAGE_NONE);
+		WRITE_ONCE(chg->lpd_reason, LPD_NONE);
+		chg->lpd_dry_count = 0;
+		chg->lpd_glitch_count = 0;
+		chg->lpd_retry_count = 0;
+		chg->lpd_unmask_valid = false;
+		cancel_delayed_work(&chg->lpd_floating_work);
+		if (chg->lpd_water_irq_masked) {
+			rc = smblib_masked_write(chg,
+					TYPE_C_INTERRUPT_EN_CFG_2_REG,
+					TYPEC_WATER_DETECTION_INT_EN_BIT,
+					TYPEC_WATER_DETECTION_INT_EN_BIT);
+			if (rc < 0)
+				smblib_err(chg, "Couldn't re-enable water IRQ on detach rc=%d\n",
+					   rc);
+			else
+				chg->lpd_water_irq_masked = false;
+		}
+	}
+	mutex_unlock(&chg->lpd_lock);
 }
 
 static void smblib_cp_status_change_work(struct work_struct *work)
@@ -8386,6 +8823,7 @@ int smblib_init(struct smb_charger *chg)
 	mutex_init(&chg->dcin_aicl_lock);
 	mutex_init(&chg->dpdm_lock);
 	mutex_init(&chg->oem_chglog_lock);
+	mutex_init(&chg->lpd_lock);
 	spin_lock_init(&chg->typec_pr_lock);
 	INIT_WORK(&chg->bms_update_work, bms_update_work);
 	INIT_WORK(&chg->pl_update_work, pl_update_work);
@@ -8399,6 +8837,7 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->bb_removal_work, smblib_bb_removal_work);
 	INIT_DELAYED_WORK(&chg->lpd_ra_open_work, smblib_lpd_ra_open_work);
 	INIT_DELAYED_WORK(&chg->lpd_detach_work, smblib_lpd_detach_work);
+	INIT_DELAYED_WORK(&chg->lpd_floating_work, smblib_lpd_floating_work);
 	INIT_DELAYED_WORK(&chg->thermal_regulation_work,
 					smblib_thermal_regulation_work);
 	INIT_DELAYED_WORK(&chg->usbov_dbc_work, smblib_usbov_dbc_work);
@@ -8566,8 +9005,10 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->pl_enable_work);
 		cancel_delayed_work_sync(&chg->uusb_otg_work);
 		cancel_delayed_work_sync(&chg->bb_removal_work);
+		alarm_cancel(&chg->lpd_recheck_timer);
 		cancel_delayed_work_sync(&chg->lpd_ra_open_work);
 		cancel_delayed_work_sync(&chg->lpd_detach_work);
+		cancel_delayed_work_sync(&chg->lpd_floating_work);
 		cancel_delayed_work_sync(&chg->thermal_regulation_work);
 		cancel_delayed_work_sync(&chg->usbov_dbc_work);
 		cancel_delayed_work_sync(&chg->role_reversal_check);
