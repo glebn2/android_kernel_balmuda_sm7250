@@ -1024,7 +1024,7 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 
 	dev_dbg(chip->dev, "%s src_sel = %d\n", __func__, lpg->src_sel);
 
-	if (lpg->src_sel == LUT_PATTERN && !chip->use_sdam)
+	if (en && lpg->src_sel == LUT_PATTERN && !chip->use_sdam)
 		val |= 1 << LPG_EN_RAMP_GEN_SHIFT;
 
 	if (en)
@@ -1074,22 +1074,26 @@ static int qpnp_lpg_pwm_src_enable(struct qpnp_lpg_channel *lpg, bool en)
 			pwm = &chip->pwm_chip.pwms[lpg_idx];
 			if ((pwm_get_output_type(pwm) == PWM_OUTPUT_MODULATED)
 						&& pwm_is_enabled(pwm)) {
+				u8 sync_mask = LPG_EN_LPG_OUT_BIT |
+					       LPG_EN_RAMP_GEN_MASK;
+
 				rc = qpnp_lpg_masked_write(&chip->lpgs[lpg_idx],
 						REG_LPG_ENABLE_CONTROL,
-						LPG_EN_LPG_OUT_BIT, 0);
+						sync_mask, 0);
 				if (rc < 0)
 					break;
 				rc = qpnp_lpg_masked_write(&chip->lpgs[lpg_idx],
 						REG_LPG_ENABLE_CONTROL,
-						LPG_EN_LPG_OUT_BIT,
-						LPG_EN_LPG_OUT_BIT);
+						sync_mask, sync_mask);
 				if (rc < 0)
 					break;
 				val |= 1 << lpg_idx;
 			}
 		}
 		mutex_lock(&lut->lock);
-		rc = qpnp_lut_write(lut, REG_LPG_LUT_RAMP_CONTROL, val);
+		rc = qpnp_lut_write(lut, REG_LPG_LUT_RAMP_CONTROL, 0);
+		if (rc == 0)
+			rc = qpnp_lut_write(lut, REG_LPG_LUT_RAMP_CONTROL, val);
 		if (rc < 0)
 			dev_err(chip->dev, "Write LPG_LUT_RAMP_CONTROL failed, rc=%d\n",
 					rc);

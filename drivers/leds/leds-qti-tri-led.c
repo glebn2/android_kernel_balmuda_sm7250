@@ -92,11 +92,15 @@ struct qpnp_tri_led_chip {
 	struct regmap		*regmap;
 	struct qpnp_led_dev	*leds;
 	struct nvmem_device	*pbs_nvmem;
+	struct led_classdev	rgb_cdev;
 	struct mutex		bus_lock;
+	struct mutex		sync_lock;
 	int			num_leds;
 	u16			reg_base;
 	u8			subtype;
 	u8			bitmap;
+	bool			rgb_sync_hold;
+	bool			rgb_cdev_registered;
 };
 
 static int qpnp_tri_led_read(struct qpnp_tri_led_chip *chip, u16 addr, u8 *val)
@@ -158,11 +162,74 @@ static int __tri_led_config_pwm(struct qpnp_led_dev *led,
 #define PBS_ARG		0x42
 #define PBS_TRIG_CLR	0xE6
 #define PBS_TRIG_SET	0xE5
+static int __tri_led_apply_en_ctl(struct qpnp_tri_led_chip *chip,
+				  u8 mask, u8 val)
+{
+	int rc = 0, i;
+	u8 pbs_val, prev_bitmap;
+
+	if (chip->subtype == TRILED_SUBTYPE_LED2H0L12 && chip->pbs_nvmem) {
+		/*
+		 * Control BOB_CONFIG_EXT_CTRL2_FORCE_EN for HR_LED through
+		 * PBS trigger. PBS trigger for enable happens if any one of
+		 * LEDs are turned on. PBS trigger for disable happens only
+		 * if all LEDs are turned off.
+		 */
+		prev_bitmap = chip->bitmap;
+		for (i = 0; i < chip->num_leds; i++) {
+			u8 id = chip->leds[i].id;
+			u8 en_bit = 1 << (TRILED_EN_CTL_MAX_BIT - id);
+
+			if (!(mask & en_bit))
+				continue;
+			if (val & en_bit)
+				chip->bitmap |= (1 << id);
+			else
+				chip->bitmap &= ~(1 << id);
+		}
+
+		if ((prev_bitmap == 0) != (chip->bitmap == 0)) {
+			pbs_val = chip->bitmap ? PBS_ENABLE : PBS_DISABLE;
+			rc = nvmem_device_write(chip->pbs_nvmem, PBS_ARG,
+				1, &pbs_val);
+			if (rc < 0) {
+				dev_err(chip->dev, "Couldn't set PBS_ARG, rc=%d\n",
+					rc);
+				return rc;
+			}
+
+			pbs_val = 1;
+			rc = nvmem_device_write(chip->pbs_nvmem,
+				PBS_TRIG_CLR, 1, &pbs_val);
+			if (rc < 0) {
+				dev_err(chip->dev, "Couldn't set PBS_TRIG_CLR, rc=%d\n",
+					rc);
+				return rc;
+			}
+
+			pbs_val = 1;
+			rc = nvmem_device_write(chip->pbs_nvmem,
+				PBS_TRIG_SET, 1, &pbs_val);
+			if (rc < 0) {
+				dev_err(chip->dev, "Couldn't set PBS_TRIG_SET, rc=%d\n",
+					rc);
+				return rc;
+			}
+		}
+	}
+
+	rc = qpnp_tri_led_masked_write(chip, TRILED_REG_EN_CTL, mask, val);
+	if (rc < 0)
+		dev_err(chip->dev, "Update addr 0x%x failed, rc=%d\n",
+			TRILED_REG_EN_CTL, rc);
+
+	return rc;
+}
+
 static int __tri_led_set(struct qpnp_led_dev *led)
 {
 	int rc = 0;
-	u8 val = 0, mask = 0, pbs_val;
-	u8 prev_bitmap;
+	u8 val = 0, mask = 0;
 
 	rc = __tri_led_config_pwm(led, &led->pwm_setting);
 	if (rc < 0) {
@@ -171,68 +238,13 @@ static int __tri_led_set(struct qpnp_led_dev *led)
 		return rc;
 	}
 
-	mask |= 1 << (TRILED_EN_CTL_MAX_BIT - led->id);
+	mask = 1 << (TRILED_EN_CTL_MAX_BIT - led->id);
+	val = (led->pwm_setting.duty_ns == 0) ? 0 : mask;
 
-	if (led->pwm_setting.duty_ns == 0)
-		val = 0;
-	else
-		val = mask;
-
-	if (led->chip->subtype == TRILED_SUBTYPE_LED2H0L12 &&
-		led->chip->pbs_nvmem) {
-		/*
-		 * Control BOB_CONFIG_EXT_CTRL2_FORCE_EN for HR_LED through
-		 * PBS trigger. PBS trigger for enable happens if any one of
-		 * LEDs are turned on. PBS trigger for disable happens only
-		 * if both LEDs are turned off.
-		 */
-
-		prev_bitmap = led->chip->bitmap;
-		if (val)
-			led->chip->bitmap |= (1 << led->id);
-		else
-			led->chip->bitmap &= ~(1 << led->id);
-
-		if (!(led->chip->bitmap & prev_bitmap)) {
-			pbs_val = led->chip->bitmap ? PBS_ENABLE : PBS_DISABLE;
-			rc = nvmem_device_write(led->chip->pbs_nvmem, PBS_ARG,
-				1, &pbs_val);
-			if (rc < 0) {
-				dev_err(led->chip->dev, "Couldn't set PBS_ARG, rc=%d\n",
-					rc);
-				return rc;
-			}
-
-			pbs_val = 1;
-			rc = nvmem_device_write(led->chip->pbs_nvmem,
-				PBS_TRIG_CLR, 1, &pbs_val);
-			if (rc < 0) {
-				dev_err(led->chip->dev, "Couldn't set PBS_TRIG_CLR, rc=%d\n",
-					rc);
-				return rc;
-			}
-
-			pbs_val = 1;
-			rc = nvmem_device_write(led->chip->pbs_nvmem,
-				PBS_TRIG_SET, 1, &pbs_val);
-			if (rc < 0) {
-				dev_err(led->chip->dev, "Couldn't set PBS_TRIG_SET, rc=%d\n",
-					rc);
-				return rc;
-			}
-		}
-	}
-
-	rc = qpnp_tri_led_masked_write(led->chip, TRILED_REG_EN_CTL,
-							mask, val);
-	if (rc < 0)
-		dev_err(led->chip->dev, "Update addr 0x%x failed, rc=%d\n",
-					TRILED_REG_EN_CTL, rc);
-
-	return rc;
+	return __tri_led_apply_en_ctl(led->chip, mask, val);
 }
 
-static int qpnp_tri_led_set(struct qpnp_led_dev *led)
+static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 {
 	u64 on_ms, off_ms, period_ns, duty_ns;
 	enum led_brightness brightness = led->led_setting.brightness;
@@ -336,13 +348,12 @@ static int qpnp_tri_led_set(struct qpnp_led_dev *led)
 
 	led->pwm_setting.duty_ns = duty_ns;
 	led->pwm_setting.period_ns = period_ns;
+	return 0;
+}
 
-	rc = __tri_led_set(led);
-	if (rc < 0) {
-		dev_err(led->chip->dev, "__tri_led_set %s failed, rc=%d\n",
-				led->cdev.name, rc);
-		return rc;
-	}
+static void qpnp_tri_led_update_state(struct qpnp_led_dev *led)
+{
+	u64 duty_ns = led->pwm_setting.duty_ns;
 
 	if (led->led_setting.blink) {
 		led->cdev.brightness = led->led_setting.brightness ?
@@ -363,8 +374,26 @@ static int qpnp_tri_led_set(struct qpnp_led_dev *led)
 	}
 
 	kc_qti_led_info_get(led->id, &led->cdev);
+}
 
-	return rc;
+static int qpnp_tri_led_set(struct qpnp_led_dev *led)
+{
+	int rc;
+
+	rc = qpnp_tri_led_prepare(led);
+	if (rc < 0)
+		return rc;
+
+	rc = __tri_led_set(led);
+	if (rc < 0) {
+		dev_err(led->chip->dev, "__tri_led_set %s failed, rc=%d\n",
+				led->cdev.name, rc);
+		return rc;
+	}
+
+	qpnp_tri_led_update_state(led);
+
+	return 0;
 }
 
 int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
@@ -372,18 +401,31 @@ int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
 {
 	struct qpnp_led_dev *led =
 		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_tri_led_chip *chip = led->chip;
 	int rc = 0;
 
-	dev_dbg(led->chip->dev, "[TRICOLOR]:%s brightness=%d\n", __func__, brightness);
+	dev_dbg(chip->dev, "[TRICOLOR]:%s brightness=%d\n", __func__, brightness);
+	mutex_lock(&chip->sync_lock);
 	mutex_lock(&led->lock);
 	if (brightness > LED_FULL)
 		brightness = LED_FULL;
 
-	if (brightness == led->led_setting.brightness &&
-			!led->blinking && !led->breathing && !led->lut_blink) {
-		mutex_unlock(&led->lock);
-		return 0;
+	if (chip->rgb_sync_hold) {
+		if (brightness == LED_OFF) {
+			led->led_setting.brightness = LED_OFF;
+			led->led_setting.on_ms = 0;
+			led->led_setting.blink = false;
+			led->led_setting.breath = false;
+			led->lut_blink = false;
+			led->cdev.brightness = LED_OFF;
+			goto unlock;
+		}
+		chip->rgb_sync_hold = false;
 	}
+
+	if (brightness == led->led_setting.brightness &&
+			!led->blinking && !led->breathing && !led->lut_blink)
+		goto unlock;
 
 	led->led_setting.brightness = brightness;
 	if (!!brightness)
@@ -396,10 +438,12 @@ int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
 
 	rc = qpnp_tri_led_set(led);
 	if (rc)
-		dev_err(led->chip->dev, "Set led failed for %s, rc=%d\n",
+		dev_err(chip->dev, "Set led failed for %s, rc=%d\n",
 				led->label, rc);
 
+unlock:
 	mutex_unlock(&led->lock);
+	mutex_unlock(&chip->sync_lock);
 
 	return rc;
 }
@@ -407,38 +451,7 @@ int qpnp_tri_led_brightness_set(struct led_classdev *led_cdev,
 int qpnp_tri_led_set_brightness(struct led_classdev *led_cdev,
 		enum led_brightness brightness)
 {
-	struct qpnp_led_dev *led =
-		container_of(led_cdev, struct qpnp_led_dev, cdev);
-	int rc = 0;
-
-	dev_dbg(led->chip->dev, "[TRICOLOR]:%s brightness=%d\n", __func__, brightness);
-	mutex_lock(&led->lock);
-	if (brightness > LED_FULL)
-		brightness = LED_FULL;
-
-	if (brightness == led->led_setting.brightness &&
-			!led->blinking && !led->breathing && !led->lut_blink) {
-		mutex_unlock(&led->lock);
-		return 0;
-	}
-
-	led->led_setting.brightness = brightness;
-	if (!!brightness)
-		led->led_setting.off_ms = 0;
-	else
-		led->led_setting.on_ms = 0;
-	led->led_setting.blink = false;
-	led->led_setting.breath = false;
-	led->lut_blink = false;
-
-	rc = qpnp_tri_led_set(led);
-	if (rc)
-		dev_err(led->chip->dev, "Set led failed for %s, rc=%d\n",
-				led->label, rc);
-
-	mutex_unlock(&led->lock);
-
-	return rc;
+	return qpnp_tri_led_brightness_set(led_cdev, (int)brightness);
 }
 
 static enum led_brightness qpnp_tri_led_get_brightness(
@@ -464,24 +477,38 @@ int qpnp_tri_led_set_blink(struct led_classdev *led_cdev,
 {
 	struct qpnp_led_dev *led =
 		container_of(led_cdev, struct qpnp_led_dev, cdev);
+	struct qpnp_tri_led_chip *chip = led->chip;
 	int rc = 0;
 
+	mutex_lock(&chip->sync_lock);
 	mutex_lock(&led->lock);
+	if (chip->rgb_sync_hold) {
+		if (*on_ms == 0) {
+			led->led_setting.blink = false;
+			led->led_setting.breath = false;
+			led->led_setting.brightness = LED_OFF;
+			led->lut_blink = false;
+			goto unlock;
+		}
+		chip->rgb_sync_hold = false;
+	}
+
 	if (led->blinking && *on_ms == led->led_setting.on_ms &&
 			*off_ms == led->led_setting.off_ms) {
 		dev_dbg(led_cdev->dev, "Ignore, on/off setting is not changed: on %lums, off %lums\n",
 						*on_ms, *off_ms);
-		mutex_unlock(&led->lock);
-		return 0;
+		goto unlock;
 	}
 
 	if (*on_ms == 0) {
 		led->led_setting.blink = false;
 		led->led_setting.breath = false;
 		led->led_setting.brightness = LED_OFF;
+		led->lut_blink = false;
 	} else if (*off_ms == 0) {
 		led->led_setting.blink = false;
 		led->led_setting.breath = false;
+		led->lut_blink = false;
 		led->led_setting.brightness = led->cdev.brightness;
 	} else {
 		led->led_setting.on_ms = *on_ms;
@@ -495,10 +522,12 @@ int qpnp_tri_led_set_blink(struct led_classdev *led_cdev,
 
 	rc = qpnp_tri_led_set(led);
 	if (rc)
-		dev_err(led->chip->dev, "Set led failed for %s, rc=%d\n",
+		dev_err(chip->dev, "Set led failed for %s, rc=%d\n",
 				led->label, rc);
 
+unlock:
 	mutex_unlock(&led->lock);
+	mutex_unlock(&chip->sync_lock);
 	return rc;
 }
 
@@ -528,8 +557,18 @@ static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
 	/* Ensure any pending brightness write completes instead of dropping it */
 	flush_work(&led_cdev->set_brightness_work);
 
+	mutex_lock(&led->chip->sync_lock);
 	mutex_lock(&led->lock);
-	if (!breath && !led->breathing && !led->lut_blink &&
+	if (led->chip->rgb_sync_hold) {
+		if (!breath) {
+			led->led_setting.breath = false;
+			led->led_setting.brightness = LED_OFF;
+			goto unlock;
+		}
+		led->chip->rgb_sync_hold = false;
+	}
+
+	if (!breath && !led->breathing && !led->blinking && !led->lut_blink &&
 	    led->led_setting.brightness == LED_OFF)
 		goto unlock;
 
@@ -550,6 +589,7 @@ static ssize_t breath_store(struct device *dev, struct device_attribute *attr,
 
 unlock:
 	mutex_unlock(&led->lock);
+	mutex_unlock(&led->chip->sync_lock);
 	return (rc < 0) ? rc : count;
 }
 
@@ -717,6 +757,7 @@ static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct qpnp_led_dev *led = container_of(led_cdev,
 						struct qpnp_led_dev, cdev);
+	struct qpnp_tri_led_chip *chip = led->chip;
 	bool en;
 	int rc = kstrtobool(buf, &en);
 	if (rc < 0)
@@ -724,7 +765,20 @@ static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
 
 	flush_work(&led_cdev->set_brightness_work);
 
+	mutex_lock(&chip->sync_lock);
 	mutex_lock(&led->lock);
+	if (chip->rgb_sync_hold) {
+		led->led_setting.blink = false;
+		led->led_setting.breath = false;
+		led->led_setting.brightness = LED_OFF;
+		led->lut_blink = en;
+		goto unlock;
+	}
+
+	if (!en && !led->lut_blink && !led->blinking && !led->breathing &&
+	    led->led_setting.brightness == LED_OFF)
+		goto unlock;
+
 	led->led_setting.blink = false;
 	led->led_setting.breath = false;
 	led->lut_blink = en;
@@ -732,12 +786,265 @@ static ssize_t blink_store(struct device *dev, struct device_attribute *attr,
 		led->led_setting.brightness = LED_OFF;
 	rc = qpnp_tri_led_set(led);
 	if (rc < 0)
-		dev_err(led->chip->dev, "Set lut_blink failed for %s, rc=%d\n",
+		dev_err(chip->dev, "Set lut_blink failed for %s, rc=%d\n",
 			led->label, rc);
+unlock:
 	mutex_unlock(&led->lock);
+	mutex_unlock(&chip->sync_lock);
 	return (rc < 0) ? rc : count;
 }
 
+static void qpnp_tri_led_rgb_brightness_set(struct led_classdev *led_cdev,
+					    enum led_brightness brightness)
+{
+	/* Virtual sync node (/sys/class/leds/rgb/rgb_blink) */
+}
+
+static ssize_t rgb_blink_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct qpnp_tri_led_chip *chip = container_of(dev_get_drvdata(dev),
+						      struct qpnp_tri_led_chip,
+						      rgb_cdev);
+	bool active = false;
+	int i;
+
+	mutex_lock(&chip->sync_lock);
+	if (!chip->rgb_sync_hold) {
+		for (i = 0; i < chip->num_leds; i++) {
+			mutex_lock(&chip->leds[i].lock);
+			if (chip->leds[i].lut_blink && chip->leds[i].blinking)
+				active = true;
+			mutex_unlock(&chip->leds[i].lock);
+		}
+	}
+	mutex_unlock(&chip->sync_lock);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", active ? 1 : 0);
+}
+
+static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct qpnp_tri_led_chip *chip = container_of(dev_get_drvdata(dev),
+						      struct qpnp_tri_led_chip,
+						      rgb_cdev);
+	bool en;
+	int i, rc = kstrtobool(buf, &en);
+	u8 en_mask = 0;
+
+	if (rc < 0)
+		return rc;
+
+	for (i = 0; i < chip->num_leds; i++)
+		flush_work(&chip->leds[i].cdev.set_brightness_work);
+
+	mutex_lock(&chip->sync_lock);
+	if (!en) {
+		chip->rgb_sync_hold = true;
+		/* Turn off all physical current sinks atomically before reconfig */
+		rc = __tri_led_apply_en_ctl(chip, TRILED_EN_CTL_MASK, 0);
+		for (i = 0; i < chip->num_leds; i++) {
+			struct qpnp_led_dev *led = &chip->leds[i];
+
+			mutex_lock(&led->lock);
+			led->led_setting.blink = false;
+			led->led_setting.breath = false;
+			led->led_setting.brightness = LED_OFF;
+			led->lut_blink = false;
+			led->blinking = false;
+			led->breathing = false;
+			led->cdev.brightness = LED_OFF;
+			led->pwm_setting.period_ns = led->pwm_setting.pre_period_ns ?
+				led->pwm_setting.pre_period_ns : PWM_PERIOD_DEFAULT_NS;
+			led->pwm_setting.duty_ns = 0;
+			__tri_led_config_pwm(led, &led->pwm_setting);
+			kc_qti_led_info_get(led->id, &led->cdev);
+			mutex_unlock(&led->lock);
+		}
+		goto unlock;
+	}
+
+	chip->rgb_sync_hold = false;
+	/*
+	 * Pass 0: inspect active LUT channels under sync_lock.
+	 * PM8150L LPG ramp generators start from LUT index 0 and step up to
+	 * lo_idx before entering [lo_idx..hi_idx], causing a permanent phase
+	 * skew of (lo_idx_b - lo_idx_a) * step_ms when channels use different
+	 * lo_idx slices.
+	 *  - Equal curves (e.g. #FF00FF, #00FFFF, #FFFF00, #FFFFFF) share a
+	 *    single slice at lo_idx=0 -> full smooth fade with 0 ms skew.
+	 *  - Unequal curves (e.g. #FF8000) need distinct LUT slices; compact
+	 *    them to 2-entry [0, peak] slices with the smallest step_ms that
+	 *    fits pause_lo/pause_hi in u8, reducing skew ~50x (400ms -> ~8ms)
+	 *    while preserving on/off timing and full PMIC hardware offload.
+	 */
+	{
+		u32 seen_pat[TRILED_NUM_MAX][TRILED_LUT_MAX_ENTRIES];
+		u32 seen_len[TRILED_NUM_MAX];
+		u32 seen_peak[TRILED_NUM_MAX];
+		u8 seen_lo[TRILED_NUM_MAX];
+		int num_seen = 0;
+		u32 max_pause = 0;
+		bool compact;
+		u32 compact_step = 1;
+		u8 next_lo = 0;
+
+		for (i = 0; i < chip->num_leds; i++) {
+			struct qpnp_led_dev *led = &chip->leds[i];
+			u32 len, j, peak = 0;
+			int s, matched = -1;
+
+			mutex_lock(&led->lock);
+			if (led->lut_blink && led->lut_duty_len > 0 &&
+			    led->lut_duty_len <= TRILED_LUT_MAX_ENTRIES) {
+				len = led->lut_duty_len;
+				for (j = 0; j < len; j++) {
+					u32 pct = min_t(u32, led->lut_duty_pcts[j], 100);
+					if (pct > peak)
+						peak = pct;
+				}
+				if (peak > 0) {
+					u32 orig_step = led->lut_ramp_step_ms ?
+							led->lut_ramp_step_ms : 50;
+					u32 orig_on = led->lut_pause_hi_ms +
+						      orig_step * len * 2;
+					u32 orig_off = led->lut_pause_lo_ms;
+
+					max_pause = max3(max_pause, orig_on, orig_off);
+					for (s = 0; s < num_seen; s++) {
+						if (seen_len[s] == len &&
+						    !memcmp(seen_pat[s],
+							    led->lut_duty_pcts,
+							    len * sizeof(u32))) {
+							matched = s;
+							break;
+						}
+					}
+					if (matched < 0 && num_seen < TRILED_NUM_MAX) {
+						memcpy(seen_pat[num_seen],
+						       led->lut_duty_pcts,
+						       len * sizeof(u32));
+						seen_len[num_seen] = len;
+						seen_peak[num_seen] = peak;
+						num_seen++;
+					}
+				}
+			}
+			mutex_unlock(&led->lock);
+		}
+
+		compact = (num_seen > 1);
+		if (compact) {
+			compact_step = max_t(u32, 1, DIV_ROUND_UP(max_pause, 255));
+			num_seen = 0;
+		}
+
+		/*
+		 * Pass 1: configure deduplicated LUT slices and enable LPG
+		 * ramp generators while physical current sinks stay off.
+		 */
+		for (i = 0; i < chip->num_leds; i++) {
+			struct qpnp_led_dev *led = &chip->leds[i];
+			int lrc, s;
+
+			mutex_lock(&led->lock);
+			if (led->lut_blink) {
+				u32 len = led->lut_duty_len;
+				u8 saved_start = led->lut_start_idx;
+				u32 saved_len = led->lut_duty_len;
+				u32 saved_step = led->lut_ramp_step_ms;
+				u32 saved_phi = led->lut_pause_hi_ms;
+				u32 saved_d0 = led->lut_duty_pcts[0];
+				u32 saved_d1 = led->lut_duty_pcts[1];
+
+				if (len > 0 && len <= TRILED_LUT_MAX_ENTRIES) {
+					if (!compact) {
+						led->lut_start_idx = 0;
+					} else {
+						u32 j, peak = 0;
+						int matched = -1;
+
+						for (j = 0; j < len; j++) {
+							u32 pct = min_t(u32, led->lut_duty_pcts[j], 100);
+							if (pct > peak)
+								peak = pct;
+						}
+						if (peak > 0) {
+							u32 orig_step = saved_step ? saved_step : 50;
+							u32 orig_on = saved_phi + orig_step * len * 2;
+
+							for (s = 0; s < num_seen; s++) {
+								if (seen_peak[s] == peak) {
+									matched = s;
+									break;
+								}
+							}
+							if (matched >= 0) {
+								led->lut_start_idx = seen_lo[matched];
+							} else if ((u32)next_lo + 2 <= QPNP_LPG_LUT_MAX_SLOTS &&
+								   num_seen < TRILED_NUM_MAX) {
+								led->lut_start_idx = next_lo;
+								seen_peak[num_seen] = peak;
+								seen_lo[num_seen] = next_lo;
+								num_seen++;
+								next_lo += 2;
+							}
+							led->lut_duty_len = 2;
+							led->lut_duty_pcts[0] = 0;
+							led->lut_duty_pcts[1] = peak;
+							led->lut_ramp_step_ms = compact_step;
+							led->lut_pause_hi_ms =
+								(orig_on > compact_step * 4) ?
+								(orig_on - compact_step * 4) : 0;
+						}
+					}
+				}
+
+				lrc = qpnp_tri_led_prepare(led);
+				led->lut_start_idx = saved_start;
+				led->lut_duty_len = saved_len;
+				led->lut_ramp_step_ms = saved_step;
+				led->lut_pause_hi_ms = saved_phi;
+				led->lut_duty_pcts[0] = saved_d0;
+				led->lut_duty_pcts[1] = saved_d1;
+				if (lrc < 0) {
+					rc = lrc;
+					mutex_unlock(&led->lock);
+					continue;
+				}
+				lrc = __tri_led_config_pwm(led, &led->pwm_setting);
+				if (lrc < 0) {
+					rc = lrc;
+					mutex_unlock(&led->lock);
+					continue;
+				}
+				if (led->pwm_setting.duty_ns != 0)
+					en_mask |= 1 << (TRILED_EN_CTL_MAX_BIT - led->id);
+				qpnp_tri_led_update_state(led);
+			} else {
+				led->pwm_setting.period_ns = led->pwm_setting.pre_period_ns ?
+					led->pwm_setting.pre_period_ns : PWM_PERIOD_DEFAULT_NS;
+				led->pwm_setting.duty_ns = 0;
+				__tri_led_config_pwm(led, &led->pwm_setting);
+				qpnp_tri_led_update_state(led);
+			}
+			mutex_unlock(&led->lock);
+		}
+	}
+
+	/* Pass 2: enable all active LED sinks in a single SPMI write */
+	{
+		int erc = __tri_led_apply_en_ctl(chip, TRILED_EN_CTL_MASK, en_mask);
+		if (erc < 0)
+			rc = erc;
+	}
+
+unlock:
+	mutex_unlock(&chip->sync_lock);
+	return (rc < 0) ? rc : count;
+}
+
+static DEVICE_ATTR_RW(rgb_blink);
 static DEVICE_ATTR_RW(breath);
 static DEVICE_ATTR_RW(blink);
 static DEVICE_ATTR_RW(start_idx);
@@ -815,6 +1122,41 @@ static int qpnp_tri_led_register(struct qpnp_tri_led_chip *chip)
 						led->label, rc);
 				goto err_out;
 			}
+		}
+	}
+
+	if (chip->num_leds > 1) {
+		bool any_modulated = false;
+
+		for (j = 0; j < chip->num_leds; j++) {
+			if (pwm_get_output_type_supported(chip->leds[j].pwm_dev)
+					& PWM_OUTPUT_MODULATED) {
+				any_modulated = true;
+				break;
+			}
+		}
+		if (any_modulated) {
+			chip->rgb_cdev.name = "rgb";
+			chip->rgb_cdev.max_brightness = LED_FULL;
+			chip->rgb_cdev.brightness_set =
+				qpnp_tri_led_rgb_brightness_set;
+			rc = devm_led_classdev_register(chip->dev,
+							&chip->rgb_cdev);
+			if (rc < 0) {
+				dev_err(chip->dev, "Register rgb sync led failed, rc=%d\n",
+					rc);
+				i = chip->num_leds - 1;
+				goto err_out;
+			}
+			rc = sysfs_create_file(&chip->rgb_cdev.dev->kobj,
+					       &dev_attr_rgb_blink.attr);
+			if (rc < 0) {
+				dev_err(chip->dev, "Create rgb_blink file failed, rc=%d\n",
+					rc);
+				i = chip->num_leds - 1;
+				goto err_out;
+			}
+			chip->rgb_cdev_registered = true;
 		}
 	}
 
@@ -971,6 +1313,7 @@ static int qpnp_tri_led_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&chip->bus_lock);
+	mutex_init(&chip->sync_lock);
 
 	rc = qpnp_tri_led_hw_init(chip);
 	if (rc) {
@@ -990,6 +1333,7 @@ static int qpnp_tri_led_probe(struct platform_device *pdev)
 					chip->subtype);
 	return 0;
 destroy:
+	mutex_destroy(&chip->sync_lock);
 	mutex_destroy(&chip->bus_lock);
 	dev_set_drvdata(chip->dev, NULL);
 
@@ -1001,11 +1345,15 @@ static int qpnp_tri_led_remove(struct platform_device *pdev)
 	int i;
 	struct qpnp_tri_led_chip *chip = dev_get_drvdata(&pdev->dev);
 
-	mutex_destroy(&chip->bus_lock);
+	if (chip->rgb_cdev_registered)
+		sysfs_remove_file(&chip->rgb_cdev.dev->kobj,
+				  &dev_attr_rgb_blink.attr);
 	for (i = 0; i < chip->num_leds; i++) {
 		sysfs_remove_files(&chip->leds[i].cdev.dev->kobj, breath_attrs);
 		mutex_destroy(&chip->leds[i].lock);
 	}
+	mutex_destroy(&chip->sync_lock);
+	mutex_destroy(&chip->bus_lock);
 	dev_set_drvdata(chip->dev, NULL);
 	return 0;
 }
