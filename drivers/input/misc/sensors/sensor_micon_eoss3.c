@@ -554,13 +554,22 @@ static int32_t get_fw_version(uint8_t *fw_ver)
     return ret;
 }
 
+static int32_t convert_acc_unit(int32_t digit);
+static int32_t convert_accuc_unit(int32_t digit);
+
 static void get_sns_value(enum sensor_e_type type, void *outdata)
 {
     SENSOR_D_LOG("start");
     switch (type){
         case SENSOR_ACC:
-            memcpy(outdata, &last_acc_data, sizeof(last_acc_data));
+        {
+            struct acceleration acc_val = last_acc_data;
+            acc_val.outX = convert_acc_unit(acc_val.outX);
+            acc_val.outY = convert_acc_unit(acc_val.outY);
+            acc_val.outZ = convert_acc_unit(acc_val.outZ);
+            memcpy(outdata, &acc_val, sizeof(acc_val));
             break;
+        }
         case SENSOR_MAG:
             memcpy(outdata, &last_mag_data, sizeof(last_mag_data));
             break;
@@ -571,8 +580,17 @@ static void get_sns_value(enum sensor_e_type type, void *outdata)
             memcpy(outdata, &last_gyro_data, sizeof(last_gyro_data));
             break;
         case SENSOR_ACC_UNCAL:
-            memcpy(outdata, &last_accuc_data, sizeof(last_accuc_data));
+        {
+            struct acc_uncalib accuc_val = last_accuc_data;
+            accuc_val.x = convert_accuc_unit(accuc_val.x);
+            accuc_val.y = convert_accuc_unit(accuc_val.y);
+            accuc_val.z = convert_accuc_unit(accuc_val.z);
+            accuc_val.cal_x = convert_accuc_unit(accuc_val.cal_x);
+            accuc_val.cal_y = convert_accuc_unit(accuc_val.cal_y);
+            accuc_val.cal_z = convert_accuc_unit(accuc_val.cal_z);
+            memcpy(outdata, &accuc_val, sizeof(accuc_val));
             break;
+        }
         case SENSOR_MAG_UNCAL:
             memcpy(outdata, &last_maguc_data, sizeof(last_maguc_data));
             break;
@@ -762,9 +780,9 @@ static void read_all_sensor_value(void)
     x = s_data.accel_xy;
     y = s_data.accel_xy >> 16;
     z = s_data.accel_z & 0xFFFF;
-    last_acc_data.outX = convert_acc_unit((int32_t)x);
-    last_acc_data.outY = convert_acc_unit((int32_t)y);
-    last_acc_data.outZ = convert_acc_unit((int32_t)z);
+    last_acc_data.outX = (int32_t)x;
+    last_acc_data.outY = (int32_t)y;
+    last_acc_data.outZ = (int32_t)z;
 
     //Magnetometer
     x = s_data.mag_xy;
@@ -852,9 +870,9 @@ static void read_all_sensor_value(void)
     memset(&acc_offsets,0, sizeof(acc_offsets));
     acc_get_ac_offsets(&acc_offsets);
 
-    last_accuc_data.x       = convert_accuc_unit((int32_t)x) + acc_offsets.nX;
-    last_accuc_data.y       = convert_accuc_unit((int32_t)y) + acc_offsets.nY;
-    last_accuc_data.z       = convert_accuc_unit((int32_t)z) + acc_offsets.nZ;
+    last_accuc_data.x       = (int32_t)x + acc_offsets.nX;
+    last_accuc_data.y       = (int32_t)y + acc_offsets.nY;
+    last_accuc_data.z       = (int32_t)z + acc_offsets.nZ;
     last_accuc_data.cal_x = (int32_t)acc_offsets.nX;
     last_accuc_data.cal_y = (int32_t)acc_offsets.nY;
     last_accuc_data.cal_z = (int32_t)acc_offsets.nZ;
@@ -2557,11 +2575,8 @@ static int32_t iio_report_events(uint8_t *batch_data, uint32_t len)
         switch (tbl_idx) {
         case SENSOR_BATCH_TBL_ACC:
             x       = combine_two_8bit_to_s16bit(*(buf+nousesize+2), *(buf+nousesize+1));
-            x       = (int16_t)convert_acc_unit((int32_t)x);
             y       = combine_two_8bit_to_s16bit(*(buf+nousesize+4), *(buf+nousesize+3));
-            y       = (int16_t)convert_acc_unit((int32_t)y);
             z       = combine_two_8bit_to_s16bit(*(buf+nousesize+6), *(buf+nousesize+5));
-            z       = (int16_t)convert_acc_unit((int32_t)z);
             data[0] = (uint8_t)x & 0x00FF;          //X_L
             data[1] = (uint8_t)((x >> 8) & 0x00FF); //X_H
             data[2] = (uint8_t)y & 0x00FF;          //Y_L
@@ -2609,11 +2624,8 @@ static int32_t iio_report_events(uint8_t *batch_data, uint32_t len)
 
         case SENSOR_BATCH_TBL_ACC_UNCAL_RAW:
             x       = combine_two_8bit_to_s16bit(*(buf+nousesize+2), *(buf+nousesize+1));
-            x       = (int16_t)convert_acc_unit((int32_t)x);
             y       = combine_two_8bit_to_s16bit(*(buf+nousesize+4), *(buf+nousesize+3));
-            y       = (int16_t)convert_acc_unit((int32_t)y);
             z       = combine_two_8bit_to_s16bit(*(buf+nousesize+6), *(buf+nousesize+5));
-            z       = (int16_t)convert_acc_unit((int32_t)z);
             acc_uncal_raw[0] = (uint8_t)x & 0x00FF;          //X_L
             acc_uncal_raw[1] = (uint8_t)((x >> 8) & 0x00FF); //X_H
             acc_uncal_raw[2] = (uint8_t)y & 0x00FF;          //Y_L
@@ -2625,11 +2637,8 @@ static int32_t iio_report_events(uint8_t *batch_data, uint32_t len)
         case SENSOR_BATCH_TBL_ACC_UNCAL_OFS:
             memcpy(data, acc_uncal_raw, sizeof(acc_uncal_raw));
             x       = combine_two_8bit_to_s16bit(*(buf+nousesize+2), *(buf+nousesize+1));
-            x       = (int16_t)convert_acc_unit((int32_t)x);
             y       = combine_two_8bit_to_s16bit(*(buf+nousesize+4), *(buf+nousesize+3));
-            y       = (int16_t)convert_acc_unit((int32_t)y);
             z       = combine_two_8bit_to_s16bit(*(buf+nousesize+6), *(buf+nousesize+5));
-            z       = (int16_t)convert_acc_unit((int32_t)z);
             data[6] = (uint8_t)x & 0x00FF;          //X_L
             data[7] = (uint8_t)((x >> 8) & 0x00FF); //X_H
             data[8] = (uint8_t)y & 0x00FF;          //Y_L
