@@ -18,6 +18,7 @@ struct qpnp_lpg_lut_params {
 	bool		ramp_dir_low_to_hi;
 	bool		pattern_repeat;
 	bool		toggle;
+	u8		pwm_size;
 	const u32	*pattern;
 	u32		pattern_length;
 };
