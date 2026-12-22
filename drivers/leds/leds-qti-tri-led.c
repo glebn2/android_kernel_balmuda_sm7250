@@ -103,6 +103,24 @@ struct qpnp_led_dev {
 	u32			breath_level;
 };
 
+#define TRILED_LUT_FIRST_SLOT		1
+#define TRILED_STOCK_SLIDE_SLOTS	48
+#define TRILED_STOCK_MAX_SHIFT		18
+#define TRILED_STOCK_MIN_WINDOW		30
+#define TRILED_STOCK_PERIOD_MS		1927
+#define TRILED_STOCK_MAX_SCALE		426
+
+struct triled_stock_plan {
+	u32	pat[TRILED_STOCK_SLIDE_SLOTS];
+	u32	eff[TRILED_NUM_MAX];
+	u8	lo[TRILED_NUM_MAX];
+	u8	psz[TRILED_NUM_MAX];
+	u8	shift[TRILED_NUM_MAX];
+	u32	win_len;
+	u16	step_ms;
+	u8	tier;
+};
+
 struct qpnp_tri_led_chip {
 	struct device		*dev;
 	struct regmap		*regmap;
@@ -111,6 +129,7 @@ struct qpnp_tri_led_chip {
 	struct led_classdev	rgb_cdev;
 	struct mutex		bus_lock;
 	struct mutex		sync_lock;
+	struct triled_stock_plan stock_plan;
 	int			num_leds;
 	u16			reg_base;
 	u8			subtype;
@@ -305,7 +324,8 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 			lp.lo_idx = led->lut_start_idx;
 			if ((u32)lp.lo_idx + len > QPNP_LPG_LUT_MAX_SLOTS) {
 				u32 slack = QPNP_LPG_LUT_MAX_SLOTS - len;
-				lp.lo_idx = slack ? (u8)((led->id * 8) % slack) : 0;
+				lp.lo_idx = (slack > 1) ?
+					(u8)(1 + ((led->id * 8) % (slack - 1))) : 0;
 			}
 			lp.hi_idx = lp.lo_idx + len - 1;
 			lp.step_ms = (u16)min_t(u32, step_ms, 0xffff);
@@ -357,20 +377,25 @@ static int qpnp_tri_led_prepare(struct qpnp_led_dev *led)
 						chosen = o->breath_lo_idx;
 						break;
 					}
-					slot = o->breath_lo_idx / TRILED_BREATH_ENTRIES;
-					if (slot >= 0 && slot < TRILED_NUM_MAX)
-						used[slot] = true;
+					if (o->breath_lo_idx >= TRILED_LUT_FIRST_SLOT) {
+						slot = (o->breath_lo_idx - TRILED_LUT_FIRST_SLOT) /
+							TRILED_BREATH_ENTRIES;
+						if (slot >= 0 && slot < TRILED_NUM_MAX)
+							used[slot] = true;
+					}
 				}
 				if (chosen < 0) {
 					for (k = 0; k < TRILED_NUM_MAX; k++) {
 						if (!used[k]) {
-							chosen = k * TRILED_BREATH_ENTRIES;
+							chosen = TRILED_LUT_FIRST_SLOT +
+								 k * TRILED_BREATH_ENTRIES;
 							break;
 						}
 					}
 				}
 				if (chosen < 0)
-					chosen = led->id * TRILED_BREATH_ENTRIES;
+					chosen = TRILED_LUT_FIRST_SLOT +
+						 led->id * TRILED_BREATH_ENTRIES;
 				lp.lo_idx = (u8)chosen;
 				led->breath_lo_idx = lp.lo_idx;
 				led->breath_level = level;
@@ -885,6 +910,313 @@ static ssize_t rgb_blink_show(struct device *dev, struct device_attribute *attr,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", active ? 1 : 0);
 }
 
+static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
+					    const u32 eff[TRILED_NUM_MAX],
+					    int num_leds)
+{
+	u32 cur_pat[TRILED_STOCK_SLIDE_SLOTS];
+	u32 dmax = 0, tol_eq;
+	int i, m;
+	bool all_equal = true;
+	u32 best_score = U32_MAX;
+
+	memset(plan, 0, sizeof(*plan));
+	for (i = 0; i < num_leds; i++) {
+		plan->eff[i] = eff[i];
+		plan->psz[i] = 9;
+		if (eff[i] > dmax)
+			dmax = eff[i];
+	}
+	if (dmax == 0)
+		return;
+
+	tol_eq = max_t(u32, 1U, dmax / 50U);
+	for (i = 0; i < num_leds; i++) {
+		u32 diff;
+
+		if (eff[i] == 0)
+			continue;
+		diff = (dmax > eff[i]) ? (dmax - eff[i]) : (eff[i] - dmax);
+		if (diff > tol_eq) {
+			all_equal = false;
+			break;
+		}
+	}
+
+	/*
+	 * Tier 1: single channel or equalized channels (e.g. Cyan, Magenta)
+	 * share the exact 47-step stock curve in LUT[1..47].
+	 */
+	if (all_equal) {
+		u32 k;
+
+		plan->tier = 1;
+		plan->win_len = TRILED_STOCK_ENTRIES;
+		plan->step_ms = TRILED_STOCK_STEP_MS;
+		for (k = 0; k < TRILED_STOCK_ENTRIES; k++) {
+			u32 v = ((u32)triled_stock_curve[k] * dmax + 60U) / 120U;
+
+			if (k == 0 && v == 0)
+				v = 1;
+			plan->pat[k] = min_t(u32, v, QPNP_LPG_LUT_MAX_VAL);
+		}
+		for (i = 0; i < num_leds; i++) {
+			if (eff[i] > 0) {
+				plan->lo[i] = TRILED_LUT_FIRST_SLOT;
+				plan->psz[i] = 9;
+				plan->shift[i] = 0;
+			}
+		}
+		return;
+	}
+
+	/*
+	 * Tier 2: arbitrary 2- and 3-channel mixed RGB ratios.
+	 * Synthesize one monotonic exponential decay curve in LUT[1..48] and
+	 * assign each active channel an overlapping window [1 + d_i .. L + d_i]
+	 * with identical length L and step_ms. Because V(k + d_i) / V(k + d_j)
+	 * = alpha^(d_i - d_j) is time-invariant and all active channels share
+	 * L * step_ms, chromaticity stays constant from peak to tail with zero
+	 * inter-channel drift and zero AP CPU wakeups.
+	 */
+	for (m = 0; m < 8; m++) {
+		u32 req_lut[TRILED_NUM_MAX] = {};
+		u8 cand_psz[TRILED_NUM_MAX] = { 9, 9, 9 };
+		u32 cmax = 0;
+		u32 alpha_q10;
+
+		for (i = 0; i < num_leds; i++) {
+			if (eff[i] == 0)
+				continue;
+			if ((m >> i) & 1) {
+				u32 v6 = (eff[i] + 4U) >> 3;
+
+				v6 = clamp_t(u32, v6, 1U, 63U);
+				cand_psz[i] = 6;
+				req_lut[i] = v6;
+			} else {
+				cand_psz[i] = 9;
+				req_lut[i] = eff[i];
+			}
+			if (req_lut[i] > cmax)
+				cmax = req_lut[i];
+		}
+		if (cmax == 0)
+			continue;
+
+		for (alpha_q10 = 870; alpha_q10 <= 984; alpha_q10 += 2) {
+			u64 acc = 1ULL << 30;
+			u8 cand_d[TRILED_NUM_MAX] = {};
+			u32 max_d = 0, d_top = TRILED_STOCK_SLIDE_SLOTS;
+			u32 max_rel_err_pm = 0;
+			u32 k, win_len, tail_val, tail_pct10, ones_run = 0;
+			u32 tail_pen = 0, q6_pen = 0, len_pen, score;
+			bool possible = true;
+
+			for (k = 0; k < TRILED_STOCK_SLIDE_SLOTS; k++) {
+				u32 v = (u32)(((u64)cmax * acc + (1ULL << 29)) >> 30);
+
+				v = clamp_t(u32, v, 1U, QPNP_LPG_LUT_MAX_VAL);
+				cur_pat[k] = v;
+				acc = (acc * alpha_q10 + 512ULL) >> 10;
+			}
+
+			for (i = 0; i < num_leds; i++) {
+				u32 di, best_err = U32_MAX;
+				int best_di = -1;
+
+				if (eff[i] == 0)
+					continue;
+				for (di = 0; di <= TRILED_STOCK_MAX_SHIFT; di++) {
+					u32 val = cur_pat[di];
+					u32 actual_eff, diff, err;
+
+					if (cand_psz[i] == 6 && val > 63U)
+						continue;
+					actual_eff = (cand_psz[i] == 6) ? (val << 3) : val;
+					diff = (actual_eff > eff[i]) ?
+					       (actual_eff - eff[i]) : (eff[i] - actual_eff);
+					err = (diff * 10000U) / eff[i];
+					if (err < best_err) {
+						best_err = err;
+						best_di = (int)di;
+					}
+				}
+				if (best_di < 0) {
+					possible = false;
+					break;
+				}
+				cand_d[i] = (u8)best_di;
+				if ((u32)best_di > max_d)
+					max_d = (u32)best_di;
+				if ((u32)best_di < d_top)
+					d_top = (u32)best_di;
+				if (best_err > max_rel_err_pm)
+					max_rel_err_pm = best_err;
+			}
+			if (!possible || max_d >= TRILED_STOCK_SLIDE_SLOTS)
+				continue;
+
+			win_len = min_t(u32, TRILED_STOCK_ENTRIES,
+					TRILED_STOCK_SLIDE_SLOTS - max_d);
+			if (win_len < TRILED_STOCK_MIN_WINDOW)
+				continue;
+
+			tail_val = cur_pat[d_top + win_len - 1];
+			tail_pct10 = (tail_val * 1000U) / cur_pat[d_top];
+			for (k = win_len; k > 0; k--) {
+				if (cur_pat[d_top + k - 1] == 1U)
+					ones_run++;
+				else
+					break;
+			}
+
+			if (tail_pct10 > 35U)
+				tail_pen += (tail_pct10 - 35U) * 25U;
+			else if (tail_pct10 < 12U && cur_pat[d_top] >= 60U)
+				tail_pen += (12U - tail_pct10) * 10U;
+			if (ones_run > 6U && cur_pat[d_top] >= 30U)
+				tail_pen += (ones_run - 6U) * 40U;
+
+			for (i = 0; i < num_leds; i++) {
+				if (eff[i] > 0 && cand_psz[i] == 6) {
+					q6_pen += 120U;
+					if (cur_pat[cand_d[i]] < 24U)
+						q6_pen += (24U - cur_pat[cand_d[i]]) * 30U;
+				}
+			}
+
+			len_pen = (TRILED_STOCK_ENTRIES - win_len) * 12U;
+			score = max_rel_err_pm * 2U + tail_pen + q6_pen + len_pen;
+			if (score < best_score) {
+				best_score = score;
+				plan->tier = 2;
+				plan->win_len = win_len;
+				plan->step_ms = (u16)DIV_ROUND_CLOSEST(
+					TRILED_STOCK_PERIOD_MS, win_len);
+				memcpy(plan->pat, cur_pat,
+				       TRILED_STOCK_SLIDE_SLOTS * sizeof(u32));
+				for (i = 0; i < num_leds; i++) {
+					if (eff[i] > 0) {
+						plan->lo[i] = (u8)(TRILED_LUT_FIRST_SLOT +
+								   cand_d[i]);
+						plan->psz[i] = cand_psz[i];
+						plan->shift[i] = cand_d[i];
+					} else {
+						plan->lo[i] = 0;
+						plan->psz[i] = 9;
+						plan->shift[i] = 0;
+					}
+				}
+			}
+		}
+	}
+}
+
+static noinline bool triled_try_apply_stock_rgb(struct qpnp_tri_led_chip *chip,
+						u8 *en_mask_out, int *rc_out)
+{
+	u32 eff[TRILED_NUM_MAX] = {};
+	int i, n_active = 0;
+	bool is_stock = true;
+	struct triled_stock_plan *plan = &chip->stock_plan;
+
+	for (i = 0; i < chip->num_leds; i++) {
+		struct qpnp_led_dev *led = &chip->leds[i];
+		u32 j, peak = 0;
+
+		mutex_lock(&led->lock);
+		if (led->lut_blink && led->lut_duty_len > 0 &&
+		    led->lut_duty_len <= TRILED_LUT_MAX_ENTRIES) {
+			for (j = 0; j < led->lut_duty_len; j++) {
+				u32 v = led->lut_raw ?
+					min_t(u32, led->lut_duty_pcts[j],
+					      QPNP_LPG_LUT_MAX_VAL) :
+					min_t(u32, led->lut_duty_pcts[j], 100U);
+				if (v > peak)
+					peak = v;
+			}
+			if (peak > 0) {
+				n_active++;
+				if (!led->lut_raw || led->lut_toggle ||
+				    led->lut_duty_len != TRILED_STOCK_ENTRIES ||
+				    led->lut_pause_lo_ms != 0 ||
+				    led->lut_pause_hi_ms != 0 ||
+				    led->lut_ramp_step_ms != TRILED_STOCK_STEP_MS) {
+					is_stock = false;
+				} else if (led->lut_pwm_size == 6) {
+					eff[i] = min_t(u32,
+						min_t(u32, peak, 63U) * 8U,
+						QPNP_LPG_LUT_MAX_VAL);
+				} else {
+					eff[i] = peak;
+				}
+			}
+		}
+		mutex_unlock(&led->lock);
+	}
+
+	if (n_active == 0 || !is_stock)
+		return false;
+
+	triled_solve_stock_rgb(plan, eff, chip->num_leds);
+	if (plan->tier == 0 || plan->win_len == 0)
+		return false;
+
+	for (i = 0; i < chip->num_leds; i++) {
+		struct qpnp_led_dev *led = &chip->leds[i];
+		int lrc;
+
+		mutex_lock(&led->lock);
+		if (led->lut_blink && plan->eff[i] > 0) {
+			struct qpnp_lpg_lut_params lp = {};
+			u64 period_ns = led->pwm_setting.pre_period_ns ?
+				led->pwm_setting.pre_period_ns :
+				PWM_PERIOD_DEFAULT_NS;
+
+			lp.lo_idx = plan->lo[i];
+			lp.hi_idx = (u8)(plan->lo[i] + plan->win_len - 1);
+			lp.step_ms = plan->step_ms;
+			lp.pause_lo_count = 0;
+			lp.pause_hi_count = 0;
+			lp.ramp_dir_low_to_hi = true;
+			lp.pattern_repeat = true;
+			lp.toggle = false;
+			lp.pwm_size = plan->psz[i];
+			lp.pattern = &plan->pat[plan->shift[i]];
+			lp.pattern_length = plan->win_len;
+
+			lrc = qpnp_lpg_set_custom_lut(led->pwm_dev, &lp);
+			if (lrc < 0) {
+				*rc_out = lrc;
+				mutex_unlock(&led->lock);
+				continue;
+			}
+			led->pwm_setting.period_ns = period_ns;
+			led->pwm_setting.duty_ns = period_ns;
+			lrc = __tri_led_config_pwm(led, &led->pwm_setting);
+			if (lrc < 0) {
+				*rc_out = lrc;
+				mutex_unlock(&led->lock);
+				continue;
+			}
+			*en_mask_out |= 1 << (TRILED_EN_CTL_MAX_BIT - led->id);
+			qpnp_tri_led_update_state(led);
+		} else {
+			led->pwm_setting.period_ns =
+				led->pwm_setting.pre_period_ns ?
+				led->pwm_setting.pre_period_ns :
+				PWM_PERIOD_DEFAULT_NS;
+			led->pwm_setting.duty_ns = 0;
+			__tri_led_config_pwm(led, &led->pwm_setting);
+			qpnp_tri_led_update_state(led);
+		}
+		mutex_unlock(&led->lock);
+	}
+
+	return true;
+}
+
 static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr,
 			       const char *buf, size_t count)
 {
@@ -929,6 +1261,9 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 	}
 
 	chip->rgb_sync_hold = false;
+	if (triled_try_apply_stock_rgb(chip, &en_mask, &rc))
+		goto apply_sinks;
+
 	/*
 	 * Pass 0: inspect active LUT channels under sync_lock.
 	 * PM8150L LPG ramp generators start from LUT index 0 and step up to
@@ -953,7 +1288,7 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 		u32 max_pause = 0;
 		bool compact;
 		u32 compact_step = 1;
-		u8 next_lo = 0;
+		u8 next_lo = TRILED_LUT_FIRST_SLOT;
 
 		for (i = 0; i < chip->num_leds; i++) {
 			struct qpnp_led_dev *led = &chip->leds[i];
@@ -1037,7 +1372,9 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 
 				if (len > 0 && len <= TRILED_LUT_MAX_ENTRIES) {
 					if (!compact) {
-						led->lut_start_idx = 0;
+						led->lut_start_idx =
+							(len < QPNP_LPG_LUT_MAX_SLOTS) ?
+							TRILED_LUT_FIRST_SLOT : 0;
 					} else {
 						u32 j, peak = 0;
 						int matched = -1;
@@ -1120,6 +1457,7 @@ static ssize_t rgb_blink_store(struct device *dev, struct device_attribute *attr
 		}
 	}
 
+apply_sinks:
 	/* Pass 2: enable all active LED sinks in a single SPMI write */
 	{
 		int erc = __tri_led_apply_en_ctl(chip, TRILED_EN_CTL_MASK, en_mask);
@@ -1166,7 +1504,7 @@ static ssize_t stock_pattern_store(struct device *dev,
 	int rc = kstrtou32(buf, 10, &scale);
 	if (rc < 0)
 		return rc;
-	if (scale > 400)
+	if (scale > TRILED_STOCK_MAX_SCALE)
 		return -EINVAL;
 	mutex_lock(&led->lock);
 	for (i = 0; i < TRILED_STOCK_ENTRIES; i++)
@@ -1174,7 +1512,7 @@ static ssize_t stock_pattern_store(struct device *dev,
 			(triled_stock_curve[i] * scale + 50) / 100,
 			QPNP_LPG_LUT_MAX_VAL);
 	led->lut_duty_len = TRILED_STOCK_ENTRIES;
-	led->lut_start_idx = 0;
+	led->lut_start_idx = TRILED_LUT_FIRST_SLOT;
 	led->lut_ramp_step_ms = TRILED_STOCK_STEP_MS;
 	led->lut_pause_lo_ms = 0;
 	led->lut_pause_hi_ms = 0;
