@@ -916,15 +916,22 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 					    int num_leds)
 {
 	u32 cur_pat[TRILED_STOCK_SLIDE_SLOTS];
-	u32 dmax = 0, tol_eq;
-	int i, m, ref_i = 0;
-	bool all_equal = true;
+	u32 u_vals[TRILED_NUM_MAX] = {};
+	u8 ch_slice[TRILED_NUM_MAX] = {};
+	int slice_rep[TRILED_NUM_MAX] = { -1, -1, -1 };
+	u32 dmax = 0, min_eff = U32_MAX, tol_eq;
+	int i, m, n_u = 0, ref_i = 0;
 	u32 best_score = U32_MAX;
 
 	memset(plan, 0, sizeof(*plan));
+	if (num_leds > TRILED_NUM_MAX)
+		num_leds = TRILED_NUM_MAX;
+
 	for (i = 0; i < num_leds; i++) {
 		plan->eff[i] = eff[i];
 		plan->psz[i] = 9;
+		if (eff[i] > 0 && eff[i] < min_eff)
+			min_eff = eff[i];
 		if (eff[i] > dmax) {
 			dmax = eff[i];
 			ref_i = i;
@@ -935,22 +942,34 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 
 	tol_eq = max_t(u32, 1U, dmax / 50U);
 	for (i = 0; i < num_leds; i++) {
-		u32 diff;
+		int s, matched = -1;
 
 		if (eff[i] == 0)
 			continue;
-		diff = (dmax > eff[i]) ? (dmax - eff[i]) : (eff[i] - dmax);
-		if (diff > tol_eq) {
-			all_equal = false;
-			break;
+		for (s = 0; s < n_u; s++) {
+			u32 diff = (eff[i] > u_vals[s]) ?
+				   (eff[i] - u_vals[s]) : (u_vals[s] - eff[i]);
+
+			if (diff <= tol_eq) {
+				matched = s;
+				break;
+			}
 		}
+		if (matched < 0) {
+			matched = n_u;
+			u_vals[n_u++] = eff[i];
+		}
+		ch_slice[i] = (u8)matched;
+		if (slice_rep[matched] < 0 ||
+		    eff[i] > eff[slice_rep[matched]])
+			slice_rep[matched] = i;
 	}
 
 	/*
 	 * Tier 1: single channel or equalized channels (e.g. Cyan, Magenta)
 	 * share the exact 47-step stock curve in LUT[1..47].
 	 */
-	if (all_equal) {
+	if (n_u <= 1) {
 		u32 k;
 
 		plan->tier = 1;
@@ -974,13 +993,107 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 	}
 
 	/*
-	 * Tier 2: arbitrary 2- and 3-channel mixed RGB ratios.
-	 * Synthesize one monotonic exponential decay curve in LUT[1..48] and
-	 * assign each active channel an overlapping window [1 + d_i .. L + d_i]
-	 * with identical length L and step_ms. Because V(k + d_i) / V(k + d_j)
-	 * = alpha^(d_i - d_j) is time-invariant and all active channels share
-	 * L * step_ms, chromaticity stays constant from peak to tail with zero
-	 * inter-channel drift and zero AP CPU wakeups.
+	 * Tier 2A: low and default brightness (dmax <= 144, or medium
+	 * brightness with a small weak channel min_eff <= 32).
+	 * At low codes the weaker channel has only a handful of integer 9-bit
+	 * levels; sliding a 1-LSB-stepping brighter channel across flat integer
+	 * weak-channel plateaus creates an alternating chromaticity sawtooth.
+	 * Instead, partition LUT[1..48] (strictly LO_INDEX >= 1, so zero phase
+	 * drift) into 2x24 @ 80 ms or 3x16 @ 120 ms slices along the concave
+	 * stock curve and lock brighter channels directly to the quantized
+	 * weakest channel, eliminating tail hue oscillation completely.
+	 */
+	if (dmax <= 144U || (dmax <= 192U && min_eff <= 32U)) {
+		u32 win_len = (n_u == 2) ? 24U : 16U;
+		u32 w_seq[24];
+		u32 k;
+		int s;
+
+		for (k = 0; k < win_len; k++) {
+			u32 idx47 = (k * (TRILED_STOCK_ENTRIES - 1U) +
+				     (win_len - 1U) / 2U) / (win_len - 1U);
+
+			w_seq[k] = ((u32)triled_stock_curve[idx47] * min_eff +
+				    60U) / 120U;
+		}
+		w_seq[0] = min_eff;
+		for (k = 1; k < win_len; k++) {
+			if (w_seq[k] > w_seq[k - 1])
+				w_seq[k] = w_seq[k - 1];
+		}
+		if (win_len >= 2U && w_seq[win_len - 1] == 0U &&
+		    w_seq[win_len - 2] >= 2U)
+			w_seq[win_len - 1] = 1U;
+
+		for (s = 0; s < n_u; s++) {
+			u32 base_off = (u32)s * win_len;
+			u32 ei = eff[slice_rep[s]];
+			u32 diff = (ei > min_eff) ?
+				   (ei - min_eff) : (min_eff - ei);
+
+			if (diff <= tol_eq) {
+				for (k = 0; k < win_len; k++)
+					plan->pat[base_off + k] = min_t(u32,
+						w_seq[k], QPNP_LPG_LUT_MAX_VAL);
+			} else {
+				u32 prev_w = 0, prev_v = 0;
+				bool have_prev = false;
+
+				for (k = 0; k < win_len; k++) {
+					u32 w = w_seq[k];
+					u32 v_i, bias;
+
+					if (k == 0) {
+						v_i = ei;
+					} else if (w == 0U) {
+						plan->pat[base_off + k] = 0U;
+						continue;
+					} else {
+						bias = (w <= 4U) ?
+						       ((min_eff * 65U) / 100U) :
+						       (min_eff / 2U);
+						v_i = (w * ei + bias) / min_eff;
+						if (v_i < 1U)
+							v_i = 1U;
+						if (w <= 6U && have_prev) {
+							while (w * prev_v > prev_w * v_i &&
+							       v_i < plan->pat[base_off + k - 1])
+								v_i++;
+						}
+					}
+					if (k > 0 && v_i > plan->pat[base_off + k - 1])
+						v_i = plan->pat[base_off + k - 1];
+					v_i = clamp_t(u32, v_i, 1U,
+						      QPNP_LPG_LUT_MAX_VAL);
+					plan->pat[base_off + k] = v_i;
+					prev_w = w;
+					prev_v = v_i;
+					have_prev = true;
+				}
+			}
+		}
+
+		plan->tier = 2;
+		plan->win_len = win_len;
+		plan->step_ms = (u16)DIV_ROUND_CLOSEST(TRILED_STOCK_PERIOD_MS,
+						       win_len);
+		for (i = 0; i < num_leds; i++) {
+			if (eff[i] > 0) {
+				plan->shift[i] = (u8)((u32)ch_slice[i] * win_len);
+				plan->lo[i] = (u8)(TRILED_LUT_FIRST_SLOT +
+						   plan->shift[i]);
+				plan->psz[i] = 9;
+			}
+		}
+		return;
+	}
+
+	/*
+	 * Tier 2B: high-brightness mixed RGB ratios (dmax > 144).
+	 * Synthesize one monotonic exponential decay curve in LUT[1..48] with
+	 * overlapping windows [1 + d_i .. L + d_i], then rewrite private weak-
+	 * channel tail slots directly from the brightest channel using floor-
+	 * biased low-code rounding so the tail never flashes green.
 	 */
 	for (m = 0; m < 8; m++) {
 		u32 req_lut[TRILED_NUM_MAX] = {};
@@ -1010,10 +1123,15 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 		for (alpha_q10 = 870; alpha_q10 <= 984; alpha_q10 += 2) {
 			u64 acc = 1ULL << 30;
 			u8 cand_d[TRILED_NUM_MAX] = {};
+			int weak_ord[TRILED_NUM_MAX];
+			int n_weak = 0, w_idx;
 			u32 max_d = 0, d_top = TRILED_STOCK_SLIDE_SLOTS;
 			u32 max_rel_err_pm = 0;
-			u32 k, win_len, tail_val, tail_pct10, ones_run = 0;
-			u32 tail_pen = 0, q6_pen = 0, len_pen, score;
+			u32 k, win_len, tail_val, tail_pct10;
+			u32 tail_pen = 0, q6_pen = 0, chroma_pen = 0;
+			u32 len_pen, score;
+			u32 e_ref = eff[ref_i];
+			u8 d_ref, s_ref;
 			bool possible = true;
 
 			for (k = 0; k < TRILED_STOCK_SLIDE_SLOTS; k++) {
@@ -1068,21 +1186,72 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 			if (win_len < TRILED_STOCK_MIN_WINDOW)
 				continue;
 
-			tail_val = cur_pat[d_top + win_len - 1];
-			tail_pct10 = (tail_val * 1000U) / cur_pat[d_top];
-			for (k = win_len; k > 0; k--) {
-				if (cur_pat[d_top + k - 1] <= 1U)
-					ones_run++;
-				else
-					break;
+			d_ref = cand_d[ref_i];
+			s_ref = (cand_psz[ref_i] == 6) ? 3 : 0;
+
+			for (i = 0; i < num_leds; i++) {
+				if (eff[i] > 0 && cand_d[i] > d_ref)
+					weak_ord[n_weak++] = i;
+			}
+			if (n_weak == 2 &&
+			    cand_d[weak_ord[0]] > cand_d[weak_ord[1]])
+				swap(weak_ord[0], weak_ord[1]);
+
+			for (w_idx = 0; w_idx < n_weak; w_idx++) {
+				int w_ch = weak_ord[w_idx];
+				u32 dw = cand_d[w_ch];
+				u32 ew = eff[w_ch];
+				u8 sw = (cand_psz[w_ch] == 6) ? 3 : 0;
+				u32 idx;
+
+				for (k = 0; k < win_len; k++) {
+					u32 g_slot = dw + k;
+					bool priv = true;
+					int o;
+					u32 rv, g_num, g_eff, gv;
+
+					for (o = 0; o < num_leds; o++) {
+						if (eff[o] > 0 &&
+						    cand_d[o] < dw &&
+						    g_slot >= cand_d[o] &&
+						    g_slot < cand_d[o] + win_len) {
+							priv = false;
+							break;
+						}
+					}
+					if (!priv)
+						continue;
+					rv = cur_pat[d_ref + k] << s_ref;
+					g_num = rv * ew;
+					if (g_num < 5U * e_ref)
+						g_eff = (g_num + (e_ref * 15U) / 100U) /
+							e_ref;
+					else
+						g_eff = (g_num + e_ref / 2U) / e_ref;
+					gv = g_eff >> sw;
+					if (cand_psz[w_ch] == 6 && gv > 63U)
+						gv = 63U;
+					cur_pat[g_slot] = gv;
+				}
+				for (idx = dw + 1; idx < dw + win_len; idx++) {
+					if (cur_pat[idx] > cur_pat[idx - 1])
+						cur_pat[idx] = cur_pat[idx - 1];
+				}
 			}
 
-			if (tail_pct10 > 35U)
-				tail_pen += (tail_pct10 - 35U) * 25U;
-			else if (tail_pct10 < 12U && cur_pat[d_top] >= 60U)
-				tail_pen += (12U - tail_pct10) * 10U;
-			if (ones_run > 6U && cur_pat[d_top] >= 30U)
-				tail_pen += (ones_run - 6U) * 40U;
+			tail_val = cur_pat[d_top + win_len - 1];
+			tail_pct10 = (tail_val * 1000U) / max_t(u32, 1U, cur_pat[d_top]);
+			if (tail_pct10 > 55U)
+				tail_pen += (tail_pct10 - 55U) * 28U;
+			else if (tail_pct10 > 35U)
+				tail_pen += (tail_pct10 - 35U) * 6U;
+			else if (tail_pct10 < 10U)
+				tail_pen += (10U - tail_pct10) * 40U;
+
+			for (k = 0; k < win_len; k++) {
+				if (cur_pat[d_ref + k] == 0U)
+					tail_pen += 200U;
+			}
 
 			for (i = 0; i < num_leds; i++) {
 				if (eff[i] > 0 && cand_psz[i] == 6) {
@@ -1092,52 +1261,46 @@ static noinline void triled_solve_stock_rgb(struct triled_stock_plan *plan,
 				}
 			}
 
-			/*
-			 * Penalize strong chromaticity drift in the dim tail
-			 * (>30% deadzone), weighting weak-channel floor excess
-			 * 3x to prevent green tinting at low codes.
-			 */
-			{
-				u32 chroma_pen = 0;
-				u32 e_ref = eff[ref_i];
-				u8 d_ref = cand_d[ref_i];
-				u8 s_ref = (cand_psz[ref_i] == 6) ? 3 : 0;
+			for (i = 0; i < num_leds; i++) {
+				u32 ei = eff[i];
+				u8 di = cand_d[i];
+				u8 si = (cand_psz[i] == 6) ? 3 : 0;
+				u32 prev_ratio = 0;
+				bool have_prev_r = false;
 
-				for (i = 0; i < num_leds; i++) {
-					u32 ei = eff[i];
-					u8 di = cand_d[i];
-					u8 si = (cand_psz[i] == 6) ? 3 : 0;
+				if (ei == 0 || i == ref_i)
+					continue;
+				for (k = 0; k < win_len; k++) {
+					u32 rv = cur_pat[d_ref + k] << s_ref;
+					u32 iv = cur_pat[di + k] << si;
+					u32 denom, ratio_pct;
 
-					if (ei == 0 || i == ref_i)
+					if (rv == 0U && iv == 0U)
 						continue;
-					for (k = 0; k < win_len; k++) {
-						u32 rv = cur_pat[d_ref + k] << s_ref;
-						u32 iv = cur_pat[di + k] << si;
-						u32 lhs, rhs, denom, rel;
-
-						if (rv == 0 && iv == 0)
-							continue;
-						lhs = iv * e_ref;
-						rhs = rv * ei;
-						denom = rhs ? rhs : 1U;
-						if (lhs > rhs) {
-							rel = min_t(u32, 300U,
-								    ((lhs - rhs) * 100U) / denom);
-							if (rel > 30U)
-								chroma_pen += (rel - 30U) * 24U;
-						} else {
-							rel = min_t(u32, 100U,
-								    ((rhs - lhs) * 100U) / denom);
-							if (rel > 30U)
-								chroma_pen += (rel - 30U) * 8U;
-						}
+					if (iv == 0U && rv > 0U) {
+						chroma_pen += 90U + rv * 15U;
+						prev_ratio = 0;
+						have_prev_r = true;
+						continue;
 					}
+					denom = max_t(u32, 1U, rv * ei);
+					ratio_pct = min_t(u32, 300U,
+							  (iv * e_ref * 100U) / denom);
+					if (ratio_pct > 105U)
+						chroma_pen += (ratio_pct - 105U) * 18U;
+					else if (ratio_pct < 80U)
+						chroma_pen += (80U - ratio_pct) * 6U;
+					if (have_prev_r &&
+					    ratio_pct > prev_ratio + 8U)
+						chroma_pen += (ratio_pct - prev_ratio) * 18U;
+					prev_ratio = ratio_pct;
+					have_prev_r = true;
 				}
-				chroma_pen /= win_len;
-				len_pen = (TRILED_STOCK_ENTRIES - win_len) * 12U;
-				score = max_rel_err_pm * 3U + tail_pen + q6_pen +
-					len_pen + chroma_pen;
 			}
+
+			len_pen = (TRILED_STOCK_ENTRIES - win_len) * 12U;
+			score = max_rel_err_pm * 3U + tail_pen + q6_pen +
+				len_pen + chroma_pen;
 			if (score < best_score) {
 				best_score = score;
 				plan->tier = 2;
