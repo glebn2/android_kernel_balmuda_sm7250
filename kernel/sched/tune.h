@@ -30,5 +30,7 @@ void schedtune_dequeue_task(struct task_struct *p, int cpu);
 #define schedtune_enqueue_task(task, cpu) do { } while (0)
 #define schedtune_dequeue_task(task, cpu) do { } while (0)
 
-#define stune_util(cpu, other_util, walt_load) cpu_util_cfs(cpu_rq(cpu))
+#define stune_util(cpu, other_util, walt_load) \
+	min_t(unsigned long, SCHED_CAPACITY_SCALE, \
+	      cpu_util_freq(cpu, walt_load) + (other_util))
 #endif /* CONFIG_SCHED_TUNE */
