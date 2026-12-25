@@ -37,9 +37,29 @@
 static int notify_user_space(struct thermal_zone_device *tz, int trip)
 {
 	char *thermal_prop[5];
+	int first_active_trip;
 	int i;
 
 	mutex_lock(&tz->lock);
+	/*
+	 * During routine periodic polling (THERMAL_EVENT_UNSPECIFIED),
+	 * thermal_zone_device_update() invokes ->throttle() once per trip
+	 * point even when temperature has not changed. Coalesce unspecified
+	 * polls to a single notification and suppress no-op broadcasts when
+	 * temperature is identical to the previous sample.
+	 */
+	if (tz->notify_event == THERMAL_EVENT_UNSPECIFIED) {
+		if (tz->temperature == tz->last_temperature) {
+			mutex_unlock(&tz->lock);
+			return 0;
+		}
+		first_active_trip = find_first_zero_bit(&tz->trips_disabled,
+							tz->trips);
+		if (trip != first_active_trip) {
+			mutex_unlock(&tz->lock);
+			return 0;
+		}
+	}
 	thermal_prop[0] = kasprintf(GFP_KERNEL, "NAME=%s", tz->type);
 	thermal_prop[1] = kasprintf(GFP_KERNEL, "TEMP=%d", tz->temperature);
 	thermal_prop[2] = kasprintf(GFP_KERNEL, "TRIP=%d", trip);
