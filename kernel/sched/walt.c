@@ -2943,6 +2943,8 @@ void add_new_task_to_grp(struct task_struct *new)
 		return;
 
 	grp = lookup_related_thread_group(DEFAULT_CGROUP_COLOC_ID);
+	if (!grp)
+		return;
 	write_lock_irqsave(&related_thread_group_lock, flags);
 
 	/*
@@ -3021,7 +3023,7 @@ unsigned int sched_get_group_id(struct task_struct *p)
 	return group_id;
 }
 
-#if defined(CONFIG_SCHED_TUNE)
+#if defined(CONFIG_SCHED_TUNE) || defined(CONFIG_UCLAMP_TASK_GROUP)
 /*
  * We create a default colocation group at boot. There is no need to
  * synchronize tasks between cgroups at creation time because the
@@ -3040,6 +3042,8 @@ static int __init create_default_coloc_group(void)
 	unsigned long flags;
 
 	grp = lookup_related_thread_group(DEFAULT_CGROUP_COLOC_ID);
+	if (!grp)
+		return 0;
 	write_lock_irqsave(&related_thread_group_lock, flags);
 	list_add(&grp->list, &active_related_thread_groups);
 	write_unlock_irqrestore(&related_thread_group_lock, flags);

@@ -3021,10 +3021,24 @@ extern void update_cgroup_boost_settings(void);
 extern void restore_cgroup_boost_settings(void);
 
 #else
+#if defined(CONFIG_UCLAMP_TASK_GROUP) && defined(CONFIG_SCHED_WALT)
+extern int sync_cgroup_colocation(struct task_struct *p, bool insert);
+static inline bool schedtune_task_colocated(struct task_struct *p)
+{
+	bool coloc;
+
+	rcu_read_lock();
+	coloc = uclamp_latency_sensitive(p);
+	rcu_read_unlock();
+
+	return coloc;
+}
+#else
 static inline bool schedtune_task_colocated(struct task_struct *p)
 {
 	return false;
 }
+#endif
 
 static inline bool task_sched_boost(struct task_struct *p)
 {
