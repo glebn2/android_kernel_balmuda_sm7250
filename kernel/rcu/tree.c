@@ -60,6 +60,7 @@
 #include <linux/random.h>
 #include <linux/trace_events.h>
 #include <linux/suspend.h>
+#include <linux/shrinker.h>
 #include <linux/ftrace.h>
 
 #include "tree.h"
@@ -2986,6 +2987,7 @@ __call_rcu(struct rcu_head *head, rcu_callback_t func,
 {
 	unsigned long flags;
 	struct rcu_data *rdp;
+	bool kfree_lazy = __is_kfree_rcu_offset((unsigned long)func);
 
 	/* Misaligned rcu_head! */
 	WARN_ON_ONCE((unsigned long)head & (sizeof(void *) - 1));
@@ -3014,7 +3016,8 @@ __call_rcu(struct rcu_head *head, rcu_callback_t func,
 			rdp = per_cpu_ptr(rsp->rda, cpu);
 		if (likely(rdp->mynode)) {
 			/* Post-boot, so this should be for a no-CBs CPU. */
-			offline = !__call_rcu_nocb(rdp, head, lazy, flags);
+			offline = !__call_rcu_nocb(rdp, head, kfree_lazy,
+						   lazy, flags);
 			WARN_ON_ONCE(offline);
 			/* Offline CPU, _call_rcu() illegal, leak callback.  */
 			local_irq_restore(flags);
@@ -3029,8 +3032,8 @@ __call_rcu(struct rcu_head *head, rcu_callback_t func,
 		if (rcu_segcblist_empty(&rdp->cblist))
 			rcu_segcblist_init(&rdp->cblist);
 	}
-	rcu_segcblist_enqueue(&rdp->cblist, head, lazy);
-	if (!lazy)
+	rcu_segcblist_enqueue(&rdp->cblist, head, kfree_lazy);
+	if (!kfree_lazy)
 		rcu_idle_count_callbacks_posted();
 
 	if (__is_kfree_rcu_offset((unsigned long)func))
@@ -3114,6 +3117,14 @@ void kfree_call_rcu(struct rcu_head *head,
 	__call_rcu(head, func, rcu_state_p, -1, 1);
 }
 EXPORT_SYMBOL_GPL(kfree_call_rcu);
+
+#ifdef CONFIG_RCU_LAZY
+void call_rcu_lazy(struct rcu_head *head, rcu_callback_t func)
+{
+	__call_rcu(head, func, rcu_state_p, -1, 1);
+}
+EXPORT_SYMBOL_GPL(call_rcu_lazy);
+#endif
 
 /*
  * Because a context switch is a grace period for RCU-sched and RCU-bh,
@@ -3730,7 +3741,7 @@ int rcutree_dead_cpu(unsigned int cpu)
 
 	for_each_rcu_flavor(rsp) {
 		rcu_cleanup_dead_cpu(cpu, rsp);
-		do_nocb_deferred_wakeup(per_cpu_ptr(rsp->rda, cpu));
+		do_nocb_deferred_wakeup_flush(per_cpu_ptr(rsp->rda, cpu));
 	}
 	return 0;
 }
@@ -3900,6 +3911,7 @@ static int rcu_pm_notify(struct notifier_block *self,
 	switch (action) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
+		rcu_nocb_flush_lazy_all();
 		if (nr_cpu_ids <= 256) /* Expediting bad for large systems. */
 			rcu_expedite_gp();
 		break;
