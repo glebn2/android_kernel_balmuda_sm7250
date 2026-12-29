@@ -1,193 +1,160 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (C) 2013 ARM Ltd.
- * Copyright (C) 2013 Linaro.
+ * Copyright (C) 2013-2020 ARM Ltd.
+ * Based on Arm Optimized Routines memcpy/copy_template (Linux 5.14+).
  *
- * This code is based on glibc cortex strings work originally authored by Linaro
- * and re-licensed under GPLv2 for the Linux kernel. The original code can
- * be found @
- *
- * http://bazaar.launchpad.net/~linaro-toolchain-dev/cortex-strings/trunk/
- * files/head:/src/aarch64/
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 as
- * published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
-
-/*
- * Copy a buffer from src to dest (alignment handled by the hardware)
+ * Non-overlapping fast copy template using offset-based load/store macros
+ * (ldrb_off, strb_off, ldrw_off, strw_off, ldr_off, str_off, ldp_off, stp_off).
  *
  * Parameters:
- *	x0 - dest
+ *	x0 - dest (preserved)
  *	x1 - src
  *	x2 - n
- * Returns:
- *	x0 - dest
+ * Caller-reserved registers untouched by this template:
+ *	x0  (dstin)
+ *	x16 (srcin for uaccess fixup)
+ *	x17 (end for uaccess fixup)
  */
+
 dstin	.req	x0
 src	.req	x1
 count	.req	x2
-tmp1	.req	x3
-tmp1w	.req	w3
-tmp2	.req	x4
-tmp2w	.req	w4
-dst	.req	x6
+dst	.req	x3
+srcend	.req	x4
+dstend	.req	x5
 
-A_l	.req	x7
-A_h	.req	x8
-B_l	.req	x9
-B_h	.req	x10
-C_l	.req	x11
-C_h	.req	x12
-D_l	.req	x13
-D_h	.req	x14
+A_l	.req	x6
+A_lw	.req	w6
+A_h	.req	x7
+B_l	.req	x8
+B_lw	.req	w8
+B_h	.req	x9
+C_l	.req	x10
+C_lw	.req	w10
+C_h	.req	x11
+D_l	.req	x12
+D_lw	.req	w12
+D_h	.req	x13
+tmp1	.req	x14
+tmp2	.req	x15
 
-	mov	dst, dstin
+	add	srcend, src, count
+	add	dstend, dstin, count
+	cmp	count, #128
+	b.hi	.Lcopy_long
+	cmp	count, #32
+	b.hi	.Lcopy32_128
+
+	/* Small copies: 0..32 bytes */
 	cmp	count, #16
-	/*When memory length is less than 16, the accessed are not aligned.*/
-	b.lo	.Ltiny15
+	b.lo	.Lcopy16
+	ldp_off	A_l, A_h, src, 0
+	ldp_off	D_l, D_h, srcend, -16
+	stp_off	A_l, A_h, dstin, 0
+	stp_off	D_l, D_h, dstend, -16
+	b	.Lexitfunc
 
-	neg	tmp2, src
-	ands	tmp2, tmp2, #15/* Bytes to reach alignment. */
-	b.eq	.LSrcAligned
-	sub	count, count, tmp2
-	/*
-	* Copy the leading memory data from src to dst in an increasing
-	* address order.By this way,the risk of overwriting the source
-	* memory data is eliminated when the distance between src and
-	* dst is less than 16. The memory accesses here are alignment.
-	*/
-	tbz	tmp2, #0, 1f
-	ldrb1	tmp1w, src, #1
-	strb1	tmp1w, dst, #1
-1:
-	tbz	tmp2, #1, 2f
-	ldrh1	tmp1w, src, #2
-	strh1	tmp1w, dst, #2
-2:
-	tbz	tmp2, #2, 3f
-	ldr1	tmp1w, src, #4
-	str1	tmp1w, dst, #4
-3:
-	tbz	tmp2, #3, .LSrcAligned
-	ldr1	tmp1, src, #8
-	str1	tmp1, dst, #8
+	/* Copy 8..15 bytes */
+.Lcopy16:
+	cmp	count, #8
+	b.lo	.Lcopy8
+	ldr_off	A_l, src, 0
+	ldr_off	D_l, srcend, -8
+	str_off	A_l, dstin, 0
+	str_off	D_l, dstend, -8
+	b	.Lexitfunc
 
-.LSrcAligned:
+	/* Copy 4..7 bytes */
+.Lcopy8:
+	cmp	count, #4
+	b.lo	.Lcopy4
+	ldrw_off A_lw, src, 0
+	ldrw_off D_lw, srcend, -4
+	strw_off A_lw, dstin, 0
+	strw_off D_lw, dstend, -4
+	b	.Lexitfunc
+
+	/* Copy 0..3 bytes */
+.Lcopy4:
+	cbz	count, .Lexitfunc
+	lsr	tmp1, count, #1
+	add	tmp2, src, tmp1
+	ldrb_off A_lw, src, 0
+	ldrb_off C_lw, srcend, -1
+	ldrb_off B_lw, tmp2, 0
+	add	tmp2, dstin, tmp1
+	strb_off A_lw, dstin, 0
+	strb_off B_lw, tmp2, 0
+	strb_off C_lw, dstend, -1
+	b	.Lexitfunc
+
+	/* Copy 33..128 bytes */
+.Lcopy32_128:
+	ldp_off	A_l, A_h, src, 0
+	ldp_off	B_l, B_h, src, 16
+	ldp_off	C_l, C_h, srcend, -32
+	ldp_off	D_l, D_h, srcend, -16
 	cmp	count, #64
-	b.ge	.Lcpy_over64
-	/*
-	* Deal with small copies quickly by dropping straight into the
-	* exit block.
-	*/
-.Ltail63:
-	/*
-	* Copy up to 48 bytes of data. At this point we only need the
-	* bottom 6 bits of count to be accurate.
-	*/
-	ands	tmp1, count, #0x30
-	b.eq	.Ltiny15
-	cmp	tmp1w, #0x20
-	b.eq	1f
-	b.lt	2f
-	ldp1	A_l, A_h, src, #16
-	stp1	A_l, A_h, dst, #16
-1:
-	ldp1	A_l, A_h, src, #16
-	stp1	A_l, A_h, dst, #16
-2:
-	ldp1	A_l, A_h, src, #16
-	stp1	A_l, A_h, dst, #16
-.Ltiny15:
-	/*
-	* Prefer to break one ldp/stp into several load/store to access
-	* memory in an increasing address order,rather than to load/store 16
-	* bytes from (src-16) to (dst-16) and to backward the src to aligned
-	* address,which way is used in original cortex memcpy. If keeping
-	* the original memcpy process here, memmove need to satisfy the
-	* precondition that src address is at least 16 bytes bigger than dst
-	* address,otherwise some source data will be overwritten when memove
-	* call memcpy directly. To make memmove simpler and decouple the
-	* memcpy's dependency on memmove, withdrew the original process.
-	*/
-	tbz	count, #3, 1f
-	ldr1	tmp1, src, #8
-	str1	tmp1, dst, #8
-1:
-	tbz	count, #2, 2f
-	ldr1	tmp1w, src, #4
-	str1	tmp1w, dst, #4
-2:
-	tbz	count, #1, 3f
-	ldrh1	tmp1w, src, #2
-	strh1	tmp1w, dst, #2
-3:
-	tbz	count, #0, .Lexitfunc
-	ldrb1	tmp1w, src, #1
-	strb1	tmp1w, dst, #1
-
+	b.hi	.Lcopy128
+	stp_off	A_l, A_h, dstin, 0
+	stp_off	B_l, B_h, dstin, 16
+	stp_off	C_l, C_h, dstend, -32
+	stp_off	D_l, D_h, dstend, -16
 	b	.Lexitfunc
 
-.Lcpy_over64:
-	subs	count, count, #128
-	b.ge	.Lcpy_body_large
-	/*
-	* Less than 128 bytes to copy, so handle 64 here and then jump
-	* to the tail.
-	*/
-	ldp1	A_l, A_h, src, #16
-	stp1	A_l, A_h, dst, #16
-	ldp1	B_l, B_h, src, #16
-	ldp1	C_l, C_h, src, #16
-	stp1	B_l, B_h, dst, #16
-	stp1	C_l, C_h, dst, #16
-	ldp1	D_l, D_h, src, #16
-	stp1	D_l, D_h, dst, #16
-
-	tst	count, #0x3f
-	b.ne	.Ltail63
+	/* Copy 65..128 bytes */
+.Lcopy128:
+	stp_off	A_l, A_h, dstin, 0
+	stp_off	B_l, B_h, dstin, 16
+	ldp_off	A_l, A_h, src, 32
+	ldp_off	B_l, B_h, src, 48
+	stp_off	A_l, A_h, dstin, 32
+	stp_off	B_l, B_h, dstin, 48
+	ldp_off	A_l, A_h, srcend, -64
+	ldp_off	B_l, B_h, srcend, -48
+	stp_off	A_l, A_h, dstend, -64
+	stp_off	B_l, B_h, dstend, -48
+	stp_off	C_l, C_h, dstend, -32
+	stp_off	D_l, D_h, dstend, -16
 	b	.Lexitfunc
 
 	/*
-	* Critical loop.  Start at a new cache line boundary.  Assuming
-	* 64 bytes per line this ensures the entire loop is in one line.
-	*/
-	.p2align	L1_CACHE_SHIFT
-.Lcpy_body_large:
-	/* pre-get 64 bytes data. */
-	ldp1	A_l, A_h, src, #16
-	ldp1	B_l, B_h, src, #16
-	ldp1	C_l, C_h, src, #16
-	ldp1	D_l, D_h, src, #16
-1:
-	/*
-	* interlace the load of next 64 bytes data block with store of the last
-	* loaded 64 bytes data.
-	*/
-	stp1	A_l, A_h, dst, #16
-	ldp1	A_l, A_h, src, #16
-	stp1	B_l, B_h, dst, #16
-	ldp1	B_l, B_h, src, #16
-	stp1	C_l, C_h, dst, #16
-	ldp1	C_l, C_h, src, #16
-	stp1	D_l, D_h, dst, #16
-	ldp1	D_l, D_h, src, #16
+	 * Copy > 128 bytes: write leading 16 bytes, align dst up to a 16-byte
+	 * boundary, run 64-byte unrolled loop, then write trailing 64 bytes.
+	 */
+.Lcopy_long:
+	ldp_off	A_l, A_h, src, 0
+	stp_off	A_l, A_h, dstin, 0
+	bic	dst, dstin, #15
+	add	dst, dst, #16
+	sub	tmp1, dst, dstin		/* 1..16 bytes already covered */
+	add	src, src, tmp1
+	sub	count, count, tmp1		/* remaining >= 113 bytes */
+	sub	count, count, #64		/* pre-subtract 64-byte tail */
+
+	.p2align L1_CACHE_SHIFT
+.Lloop64:
+	ldp_off	A_l, A_h, src, 0
+	ldp_off	B_l, B_h, src, 16
+	ldp_off	C_l, C_h, src, 32
+	ldp_off	D_l, D_h, src, 48
+	add	src, src, #64
+	stp_off	A_l, A_h, dst, 0
+	stp_off	B_l, B_h, dst, 16
+	stp_off	C_l, C_h, dst, 32
+	stp_off	D_l, D_h, dst, 48
+	add	dst, dst, #64
 	subs	count, count, #64
-	b.ge	1b
-	stp1	A_l, A_h, dst, #16
-	stp1	B_l, B_h, dst, #16
-	stp1	C_l, C_h, dst, #16
-	stp1	D_l, D_h, dst, #16
+	b.gt	.Lloop64
 
-	tst	count, #0x3f
-	b.ne	.Ltail63
+	/* Write the last full 64 bytes (covers remaining 1..64 bytes) */
+	ldp_off	A_l, A_h, srcend, -64
+	ldp_off	B_l, B_h, srcend, -48
+	ldp_off	C_l, C_h, srcend, -32
+	ldp_off	D_l, D_h, srcend, -16
+	stp_off	A_l, A_h, dstend, -64
+	stp_off	B_l, B_h, dstend, -48
+	stp_off	C_l, C_h, dstend, -32
+	stp_off	D_l, D_h, dstend, -16
+
 .Lexitfunc:
