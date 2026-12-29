@@ -688,7 +688,7 @@ enum hrtimer_restart sensor_poll(struct hrtimer *timer)
     delay_ms = atomic_read(&(obj->poll_time));
     sensor_inform_ts_noize_reduction_info(obj->name, delay_ms);
     queue_work(obj->poll_wq, &obj->work);
-    hrtimer_forward(timer, hrtimer_get_expires(timer), ms_to_ktime(delay_ms));
+    hrtimer_forward(timer, hrtimer_cb_get_time(timer), ms_to_ktime(delay_ms));
 
     SENSOR_N_LOG("end");
 
