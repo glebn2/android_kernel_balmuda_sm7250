@@ -80,6 +80,7 @@ typedef uintptr_t uptrval;
  * without overflowing output buffer
  */
 #define MATCH_SAFEGUARD_DISTANCE  ((2 * WILDCOPYLENGTH) - MINMATCH)
+#define FASTLOOP_SAFE_DISTANCE 64
 
 /* Increase this value ==> compression run slower on incompressible data */
 #define LZ4_SKIPTRIGGER 6
@@ -178,6 +179,25 @@ static FORCE_INLINE void LZ4_wildCopy(void *dstPtr,
 		LZ4_copy8(d, s);
 		d += 8;
 		s += 8;
+	} while (d < e);
+}
+
+/*
+ * customized variant of memcpy, which can overwrite up to 32 bytes beyond
+ * dstEnd; copies two times 16 bytes so it stays compatible with offsets >= 16.
+ */
+static FORCE_INLINE void LZ4_wildCopy32(void *dstPtr,
+	const void *srcPtr, void *dstEnd)
+{
+	BYTE *d = (BYTE *)dstPtr;
+	const BYTE *s = (const BYTE *)srcPtr;
+	BYTE *const e = (BYTE *)dstEnd;
+
+	do {
+		LZ4_memcpy(d, s, 16);
+		LZ4_memcpy(d + 16, s + 16, 16);
+		d += 32;
+		s += 32;
 	} while (d < e);
 }
 
