@@ -689,7 +689,7 @@ static void calculate_next_wakeup(uint32_t *next_wakeup_us,
 }
 
 static int cpu_power_select(struct cpuidle_device *dev,
-		struct lpm_cpu *cpu)
+		struct lpm_cpu *cpu, bool *stop_tick)
 {
 	ktime_t delta_next;
 	int best_level = 0;
@@ -786,6 +786,13 @@ static int cpu_power_select(struct cpuidle_device *dev,
 	}
 
 done_select:
+	if (best_level == 0 && !tick_nohz_tick_stopped() &&
+	    (sleep_us < TICK_USEC ||
+	     (predicted && predicted < TICK_USEC) ||
+	     (next_event_us && next_event_us < TICK_USEC) ||
+	     (cpu->bias && cpu->bias < TICK_NSEC)))
+		*stop_tick = false;
+
 	trace_cpu_power_select(best_level, sleep_us, latency_us, next_event_us);
 
 	trace_cpu_pred_select(idx_restrict_time ? 2 : (ipi_predicted ?
@@ -1403,7 +1410,7 @@ static int lpm_cpuidle_select(struct cpuidle_driver *drv,
 	if (!cpu)
 		return 0;
 
-	return cpu_power_select(dev, cpu);
+	return cpu_power_select(dev, cpu, stop_tick);
 }
 
 static void update_ipi_history(int cpu)
