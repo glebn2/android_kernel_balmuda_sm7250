@@ -15,6 +15,7 @@
 #include <linux/dax.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
+#include <linux/mm_inline.h>
 
 /*
  *		Double CLOCK lists
@@ -249,9 +250,10 @@ void *workingset_eviction(struct address_space *mapping, struct page *page)
  */
 void workingset_refault(struct page *page, void *shadow)
 {
+	bool file = page_is_file_cache(page);
 	unsigned long refault_distance;
+	unsigned long workingset_size;
 	struct pglist_data *pgdat;
-	unsigned long active_file;
 	struct mem_cgroup *memcg;
 	unsigned long eviction;
 	struct lruvec *lruvec;
@@ -283,34 +285,37 @@ void workingset_refault(struct page *page, void *shadow)
 		goto out;
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	refault = atomic_long_read(&lruvec->inactive_age);
-	active_file = lruvec_lru_size(lruvec, LRU_ACTIVE_FILE, MAX_NR_ZONES);
 
 	/*
 	 * Calculate the refault distance
 	 *
 	 * The unsigned subtraction here gives an accurate distance
-	 * across inactive_age overflows in most cases. There is a
-	 * special case: usually, shadow entries have a short lifetime
-	 * and are either refaulted or reclaimed along with the inode
-	 * before they get too old.  But it is not impossible for the
-	 * inactive_age to lap a shadow entry in the field, which can
-	 * then result in a false small refault distance, leading to a
-	 * false activation should this old entry actually refault
-	 * again.  However, earlier kernels used to deactivate
-	 * unconditionally with *every* reclaim invocation for the
-	 * longest time, so the occasional inappropriate activation
-	 * leading to pressure on the active list is not a problem.
+	 * across inactive_age overflows in most cases.
 	 */
 	refault_distance = (refault - eviction) & EVICTION_MASK;
 
 	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
 
 	/*
-	 * Compare the distance to the existing workingset size. We
-	 * don't act on pages that couldn't stay resident even if all
-	 * the memory was available to the page cache.
+	 * Compare the distance to the existing workingset size. When swap is
+	 * enabled, anonymous and file pages compete for the same memory pool,
+	 * so account active pages of both types plus inactive pages of the
+	 * competing type.
 	 */
-	if (refault_distance > active_file)
+	workingset_size = lruvec_lru_size(lruvec, LRU_ACTIVE_FILE, MAX_NR_ZONES);
+	if (!file) {
+		workingset_size += lruvec_lru_size(lruvec, LRU_ACTIVE_ANON,
+						   MAX_NR_ZONES);
+		workingset_size += lruvec_lru_size(lruvec, LRU_INACTIVE_FILE,
+						   MAX_NR_ZONES);
+	} else if (total_swap_pages > 0) {
+		workingset_size += lruvec_lru_size(lruvec, LRU_ACTIVE_ANON,
+						   MAX_NR_ZONES);
+		workingset_size += lruvec_lru_size(lruvec, LRU_INACTIVE_ANON,
+						   MAX_NR_ZONES);
+	}
+
+	if (refault_distance > workingset_size)
 		goto out;
 
 	SetPageActive(page);

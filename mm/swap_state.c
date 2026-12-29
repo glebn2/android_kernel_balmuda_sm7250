@@ -111,11 +111,14 @@ void show_swap_cache_info(void)
  * __add_to_swap_cache resembles add_to_page_cache_locked on swapper_space,
  * but sets SwapCache flag and private instead of mapping and index.
  */
-int __add_to_swap_cache(struct page *page, swp_entry_t entry)
+int __add_to_swap_cache(struct page *page, swp_entry_t entry,
+			gfp_t gfp, void **shadowp)
 {
-	int error, i, nr = hpage_nr_pages(page);
-	struct address_space *address_space;
+	struct address_space *address_space = swap_address_space(entry);
 	pgoff_t idx = swp_offset(entry);
+	XA_STATE(xas, &address_space->i_pages, idx);
+	int i, nr = hpage_nr_pages(page);
+	void *old;
 
 	VM_BUG_ON_PAGE(!PageLocked(page), page);
 	VM_BUG_ON_PAGE(PageSwapCache(page), page);
@@ -124,78 +127,140 @@ int __add_to_swap_cache(struct page *page, swp_entry_t entry)
 	page_ref_add(page, nr);
 	SetPageSwapCache(page);
 
-	address_space = swap_address_space(entry);
-	xa_lock_irq(&address_space->i_pages);
-	for (i = 0; i < nr; i++) {
-		set_page_private(page + i, entry.val + i);
-		error = radix_tree_insert(&address_space->i_pages,
-					  idx + i, page + i);
-		if (unlikely(error))
-			break;
-	}
-	if (likely(!error)) {
-		address_space->nrpages += nr;
-		__mod_node_page_state(page_pgdat(page), NR_FILE_PAGES, nr);
-		ADD_CACHE_INFO(add_total, nr);
-	} else {
-		/*
-		 * Only the context which have set SWAP_HAS_CACHE flag
-		 * would call add_to_swap_cache().
-		 * So add_to_swap_cache() doesn't returns -EEXIST.
-		 */
-		VM_BUG_ON(error == -EEXIST);
-		set_page_private(page + i, 0UL);
-		while (i--) {
-			radix_tree_delete(&address_space->i_pages, idx + i);
-			set_page_private(page + i, 0UL);
+	xas_set_update(&xas, workingset_update_node);
+	do {
+		xas_lock_irq(&xas);
+		for (i = 0; i < nr; i++) {
+			set_page_private(page + i, entry.val + i);
+			xas_set(&xas, idx + i);
+			old = xas_store(&xas, page + i);
+			if (xas_error(&xas)) {
+				set_page_private(page + i, 0UL);
+				break;
+			}
+			if (xa_is_value(old)) {
+				address_space->nrexceptional--;
+				if (shadowp && nr == 1)
+					*shadowp = old;
+			}
 		}
+		if (likely(!xas_error(&xas))) {
+			address_space->nrpages += nr;
+			__mod_node_page_state(page_pgdat(page),
+					      NR_FILE_PAGES, nr);
+			ADD_CACHE_INFO(add_total, nr);
+		} else if (i > 0) {
+			XA_STATE(undo_xas, &address_space->i_pages, idx);
+
+			xas_set_update(&undo_xas, workingset_update_node);
+			while (i--) {
+				xas_set(&undo_xas, idx + i);
+				xas_store(&undo_xas, NULL);
+				set_page_private(page + i, 0UL);
+			}
+		}
+		xas_unlock_irq(&xas);
+	} while (xas_nomem(&xas, gfp));
+
+	if (xas_error(&xas)) {
 		ClearPageSwapCache(page);
 		page_ref_sub(page, nr);
+		return xas_error(&xas);
 	}
-	xa_unlock_irq(&address_space->i_pages);
-
-	return error;
+	return 0;
 }
-
 
 int add_to_swap_cache(struct page *page, swp_entry_t entry, gfp_t gfp_mask)
 {
-	int error;
-
-	error = radix_tree_maybe_preload_order(gfp_mask, compound_order(page));
-	if (!error) {
-		error = __add_to_swap_cache(page, entry);
-		radix_tree_preload_end();
-	}
-	return error;
+	return __add_to_swap_cache(page, entry, gfp_mask, NULL);
 }
 
 /*
  * This must be called only on pages that have
  * been verified to be in the swap cache.
  */
-void __delete_from_swap_cache(struct page *page)
+void __delete_from_swap_cache(struct page *page, void *shadow)
 {
 	struct address_space *address_space;
 	int i, nr = hpage_nr_pages(page);
 	swp_entry_t entry;
 	pgoff_t idx;
+	XA_STATE(xas, NULL, 0);
 
 	VM_BUG_ON_PAGE(!PageLocked(page), page);
 	VM_BUG_ON_PAGE(!PageSwapCache(page), page);
 	VM_BUG_ON_PAGE(PageWriteback(page), page);
+	VM_BUG_ON_PAGE(nr != 1 && shadow, page);
 
 	entry.val = page_private(page);
 	address_space = swap_address_space(entry);
 	idx = swp_offset(entry);
+	xas.xa = &address_space->i_pages;
+	xas_set_update(&xas, workingset_update_node);
 	for (i = 0; i < nr; i++) {
-		radix_tree_delete(&address_space->i_pages, idx + i);
+		xas_set(&xas, idx + i);
+		xas_store(&xas, shadow);
 		set_page_private(page + i, 0);
 	}
 	ClearPageSwapCache(page);
+	if (shadow) {
+		address_space->nrexceptional += nr;
+		smp_wmb();
+	}
 	address_space->nrpages -= nr;
 	__mod_node_page_state(page_pgdat(page), NR_FILE_PAGES, -nr);
 	ADD_CACHE_INFO(del_total, nr);
+}
+
+void *get_shadow_from_swap_cache(swp_entry_t entry)
+{
+	struct address_space *address_space = swap_address_space(entry);
+	pgoff_t idx = swp_offset(entry);
+	XA_STATE(xas, &address_space->i_pages, idx);
+	void *old;
+
+	xas_set_update(&xas, workingset_update_node);
+	xas_lock_irq(&xas);
+	old = xas_load(&xas);
+	if (xa_is_value(old)) {
+		xas_store(&xas, NULL);
+		address_space->nrexceptional--;
+	} else {
+		old = NULL;
+	}
+	xas_unlock_irq(&xas);
+	return old;
+}
+
+void clear_shadow_from_swap_cache(int type, unsigned long begin,
+				  unsigned long end)
+{
+	unsigned long curr = begin;
+	void *old;
+
+	for (;;) {
+		swp_entry_t entry = swp_entry(type, curr);
+		unsigned long next = (curr & ~(SWAP_ADDRESS_SPACE_PAGES - 1)) +
+				     SWAP_ADDRESS_SPACE_PAGES;
+		unsigned long last = min(end, next - 1);
+		struct address_space *address_space = swap_address_space(entry);
+		XA_STATE(xas, &address_space->i_pages, curr);
+		unsigned long flags;
+
+		xas_set_update(&xas, workingset_update_node);
+		xas_lock_irqsave(&xas, flags);
+		xas_for_each(&xas, old, last) {
+			if (!xa_is_value(old))
+				continue;
+			xas_store(&xas, NULL);
+			address_space->nrexceptional--;
+		}
+		xas_unlock_irqrestore(&xas, flags);
+
+		if (last >= end)
+			break;
+		curr = next;
+	}
 }
 
 /**
@@ -271,7 +336,7 @@ void delete_from_swap_cache(struct page *page)
 
 	address_space = swap_address_space(entry);
 	xa_lock_irq(&address_space->i_pages);
-	__delete_from_swap_cache(page);
+	__delete_from_swap_cache(page, NULL);
 	xa_unlock_irq(&address_space->i_pages);
 
 	put_swap_page(page, entry);
@@ -415,18 +480,10 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 		}
 
 		/*
-		 * call radix_tree_preload() while we can wait.
-		 */
-		err = radix_tree_maybe_preload(gfp_mask & GFP_RECLAIM_MASK);
-		if (err)
-			break;
-
-		/*
 		 * Swap entry may have been freed since our caller observed it.
 		 */
 		err = swapcache_prepare(entry);
 		if (err == -EEXIST) {
-			radix_tree_preload_end();
 			/*
 			 * We might race against get_swap_page() and stumble
 			 * across a SWAP_HAS_CACHE swap_map entry whose page
@@ -435,26 +492,26 @@ struct page *__read_swap_cache_async(swp_entry_t entry, gfp_t gfp_mask,
 			cond_resched();
 			continue;
 		}
-		if (err) {		/* swp entry is obsolete ? */
-			radix_tree_preload_end();
+		if (err)		/* swp entry is obsolete ? */
 			break;
-		}
 
-		/* May fail (-ENOMEM) if radix-tree node allocation failed. */
+		/* May fail (-ENOMEM) if xarray node allocation failed. */
 		__SetPageLocked(new_page);
 		__SetPageSwapBacked(new_page);
-		err = __add_to_swap_cache(new_page, entry);
-		if (likely(!err)) {
-			radix_tree_preload_end();
-			/*
-			 * Initiate read into locked page and return.
-			 */
-			SetPageWorkingset(new_page);
-			lru_cache_add_anon(new_page);
-			*new_page_allocated = true;
-			return new_page;
+		{
+			void *shadow = NULL;
+
+			err = __add_to_swap_cache(new_page, entry,
+						  gfp_mask & GFP_RECLAIM_MASK,
+						  &shadow);
+			if (likely(!err)) {
+				if (shadow)
+					workingset_refault(new_page, shadow);
+				lru_cache_add(new_page);
+				*new_page_allocated = true;
+				return new_page;
+			}
 		}
-		radix_tree_preload_end();
 		__ClearPageLocked(new_page);
 		/*
 		 * add_to_swap_cache() doesn't return -EEXIST, so we can safely
@@ -643,11 +700,27 @@ int init_swap_address_space(unsigned int type, unsigned long nr_pages)
 void exit_swap_address_space(unsigned int type)
 {
 	struct address_space *spaces;
+	unsigned int i, nr;
 
 	spaces = swapper_spaces[type];
+	nr = nr_swapper_spaces[type];
 	nr_swapper_spaces[type] = 0;
 	rcu_assign_pointer(swapper_spaces[type], NULL);
 	synchronize_rcu();
+	for (i = 0; i < nr; i++) {
+		XA_STATE(xas, &spaces[i].i_pages, 0);
+		void *old;
+
+		xas_set_update(&xas, workingset_update_node);
+		xas_lock_irq(&xas);
+		xas_for_each(&xas, old, ULONG_MAX) {
+			if (!xa_is_value(old))
+				continue;
+			xas_store(&xas, NULL);
+			spaces[i].nrexceptional--;
+		}
+		xas_unlock_irq(&xas);
+	}
 	kvfree(spaces);
 }
 
