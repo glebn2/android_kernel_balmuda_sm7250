@@ -48,6 +48,7 @@ struct oem_hkadc_chip {
 	struct power_supply		*hkadc_psy;
 	unsigned int			hkadc_monitor_ms;
 	unsigned int			hkadc_monitor_resume_ms;
+	int				usb_temp_level;
 	struct delayed_work		hkadc_monitor_work;
 	struct monitor_setting	therm_setting;
 };
@@ -173,12 +174,15 @@ static int get_prop_lcd_therm(struct oem_hkadc_chip *chip)
 	return temp;
 }
 
-static int get_prop_usb_therm(struct oem_hkadc_chip *chip)
+static int oem_hkadc_read_usb_therm(struct oem_hkadc_chip *chip,
+				    bool *level_changed)
 {
 	int rc = 0;
 	int temp = DEFAULT_TEMP;
 	union power_supply_propval ret = {0,};
-	static int usb_temp_level = USB_ALERT_BOOT;
+
+	if (level_changed)
+		*level_changed = false;
 
 	if (chip->therm_setting.usb_therm_chan == NULL) {
 		pr_debug("usb-therm channel unavailable\n");
@@ -198,15 +202,22 @@ static int get_prop_usb_therm(struct oem_hkadc_chip *chip)
 	} else if (temp <= USB_THERM_NORMAL) {
 		ret.intval = USB_ALERT_BOOT;
 	} else {
-		ret.intval = usb_temp_level;
+		ret.intval = chip->usb_temp_level;
 	}
-	if (usb_temp_level != ret.intval) {
-		usb_temp_level = ret.intval;
-		pr_debug("set property usb_temp_level:%d\n", usb_temp_level);
-		rc = power_supply_set_property(batt_psy, POWER_SUPPLY_PROP_USB_TEMP_LEVEL, &ret);
+	if (chip->usb_temp_level != ret.intval) {
+		chip->usb_temp_level = ret.intval;
+		pr_debug("set property usb_temp_level:%d\n", chip->usb_temp_level);
+		power_supply_set_property(batt_psy, POWER_SUPPLY_PROP_USB_TEMP_LEVEL, &ret);
+		if (level_changed)
+			*level_changed = true;
 	}
 
 	return temp;
+}
+
+static int get_prop_usb_therm(struct oem_hkadc_chip *chip)
+{
+	return oem_hkadc_read_usb_therm(chip, NULL);
 }
 
 static int get_prop_xo_therm(struct oem_hkadc_chip *chip)
@@ -382,10 +393,14 @@ static void oem_hkadc_monitor(struct work_struct *work)
 {
 	struct oem_hkadc_chip *chip = container_of(work,
 		struct oem_hkadc_chip, hkadc_monitor_work.work);
+	bool level_changed = false;
 
-	power_supply_changed(chip->hkadc_psy);
+	oem_hkadc_read_usb_therm(chip, &level_changed);
+	if (level_changed)
+		power_supply_changed(chip->hkadc_psy);
 
-	schedule_delayed_work(&chip->hkadc_monitor_work,
+	queue_delayed_work(system_freezable_power_efficient_wq,
+		&chip->hkadc_monitor_work,
 		msecs_to_jiffies(chip->hkadc_monitor_ms));
 }
 
@@ -578,8 +593,10 @@ static int oem_hkadc_probe(struct platform_device *pdev)
 	batt_psy = power_supply_get_by_name("battery");
 	if (!batt_psy) {
 		pr_err("battery power supply not found deferring probe\n");
-		return rc;
+		return -EPROBE_DEFER;
 	}
+
+	chip->usb_temp_level = USB_ALERT_BOOT;
 
 	rc = oem_hkadc_init_psy(chip);
 	if (rc < 0) {
@@ -589,7 +606,8 @@ static int oem_hkadc_probe(struct platform_device *pdev)
 
 	INIT_DELAYED_WORK(&chip->hkadc_monitor_work, oem_hkadc_monitor);
 
-	schedule_delayed_work(&chip->hkadc_monitor_work, 0);
+	queue_delayed_work(system_freezable_power_efficient_wq,
+		&chip->hkadc_monitor_work, 0);
 
 	pr_info("probe success\n");
 
@@ -618,7 +636,8 @@ static int oem_hkadc_resume(struct device *dev)
 {
 	struct oem_hkadc_chip *chip = dev_get_drvdata(dev);
 
-	schedule_delayed_work(&chip->hkadc_monitor_work,
+	queue_delayed_work(system_freezable_power_efficient_wq,
+		&chip->hkadc_monitor_work,
 		msecs_to_jiffies(chip->hkadc_monitor_resume_ms));
 	return 0;
 }
