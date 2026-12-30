@@ -1522,6 +1522,7 @@ activate_locked:
 			SetPageActive(page);
 			pgactivate++;
 			count_memcg_page_event(page, PGACTIVATE);
+			workingset_activation(page);
 		}
 keep_locked:
 		unlock_page(page);
@@ -1596,7 +1597,8 @@ unsigned long reclaim_pages_from_list(struct list_head *page_list,
 	struct page *page;
 
 	list_for_each_entry(page, page_list, lru)
-		ClearPageActive(page);
+		if (TestClearPageActive(page))
+			SetPageWorkingset(page);
 
 	nr_reclaimed = shrink_page_list(page_list, NULL, &sc,
 			TTU_IGNORE_ACCESS, NULL, true);
@@ -2306,8 +2308,8 @@ static bool inactive_list_is_low(struct lruvec *lruvec, bool file,
 	 * is being established. Disable active list protection to get
 	 * rid of the stale workingset quickly.
 	 */
-	refaults = lruvec_page_state(lruvec, WORKINGSET_ACTIVATE);
-	if (lruvec->refaults != refaults) {
+	refaults = atomic_long_read(&lruvec->refault_activations[file]);
+	if (lruvec->refaults[file] != refaults) {
 		inactive_ratio = 0;
 	} else {
 		gb = (inactive + active) >> (30 - PAGE_SHIFT);
@@ -3085,12 +3087,13 @@ static void snapshot_refaults(struct mem_cgroup *root_memcg, pg_data_t *pgdat)
 
 	memcg = mem_cgroup_iter(root_memcg, NULL, NULL);
 	do {
-		unsigned long refaults;
 		struct lruvec *lruvec;
 
 		lruvec = mem_cgroup_lruvec(pgdat, memcg);
-		refaults = lruvec_page_state(lruvec, WORKINGSET_ACTIVATE);
-		lruvec->refaults = refaults;
+		lruvec->refaults[0] =
+			atomic_long_read(&lruvec->refault_activations[0]);
+		lruvec->refaults[1] =
+			atomic_long_read(&lruvec->refault_activations[1]);
 	} while ((memcg = mem_cgroup_iter(root_memcg, memcg, NULL)));
 }
 

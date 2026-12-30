@@ -321,6 +321,7 @@ void workingset_refault(struct page *page, void *shadow)
 	SetPageActive(page);
 	atomic_long_inc(&lruvec->inactive_age);
 	inc_lruvec_state(lruvec, WORKINGSET_ACTIVATE);
+	atomic_long_inc(&lruvec->refault_activations[file]);
 
 	/* Page was active prior to eviction */
 	if (workingset) {
