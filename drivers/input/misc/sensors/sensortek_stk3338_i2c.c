@@ -258,7 +258,7 @@ static const struct GAIN_TABLE_C {
 #define NUM_OF_COLOR 5
 #define ALS_EXP_OF_NV_TH 1000
 #define ALS_EXP_OF_NV_COEF 10000
-#define ALS_ALS_C_TH 0x0100
+#define ALS_MAX_LUX_VAL 65535
 
 static u16 nv_proximity_detect[NUM_OF_COLOR] =
 	{0x0320, 0x0320, 0x0320, 0x0320, 0x0320};
@@ -369,31 +369,22 @@ static int als_get_coef(CALC_DATA *calc_data, PS_ALS_DATA *ps_als)
 		calc_data->src = LIGHT_CANDESCENT;
 		calc_data->alpha = nv_photosensor_a0[ps_als->color];
 		calc_data->beta = nv_photosensor_b0[ps_als->color];
-	} else if ((calc_data->ratio >= nv_photosensor_th0[ps_als->color]) &&
-		   (calc_data->ratio < nv_photosensor_th1[ps_als->color])) {
+	} else if (calc_data->ratio < nv_photosensor_th1[ps_als->color]) {
 		calc_data->src = LIGHT_INTERMEDIATE;
 		calc_data->alpha = nv_photosensor_a1[ps_als->color];
 		calc_data->beta = nv_photosensor_b1[ps_als->color];
-	} else if ((calc_data->ratio >= nv_photosensor_th1[ps_als->color]) &&
-		   (calc_data->ratio < nv_photosensor_th2[ps_als->color])) {
+	} else if (calc_data->ratio < nv_photosensor_th2[ps_als->color]) {
 		calc_data->src = LIGHT_SOLAR;
 		calc_data->alpha = nv_photosensor_a2[ps_als->color];
 		calc_data->beta = nv_photosensor_b2[ps_als->color];
-	} else if ((calc_data->ratio >= nv_photosensor_th2[ps_als->color]) &&
-		   (calc_data->ratio < nv_photosensor_th3[ps_als->color])) {
+	} else if (calc_data->ratio < nv_photosensor_th3[ps_als->color]) {
 		calc_data->src = LIGHT_LED_BULB;
 		calc_data->alpha = nv_photosensor_a3[ps_als->color];
 		calc_data->beta = nv_photosensor_b3[ps_als->color];
-	} else if (((calc_data->ratio >= nv_photosensor_th3[ps_als->color]) &&
-		    (calc_data->ratio <  nv_photosensor_th4[ps_als->color])) ||
-		    (calc_data->als_output <= ALS_ALS_C_TH && calc_data->als1_output <= ALS_ALS_C_TH)) {
+	} else {
 		calc_data->src = LIGHT_FLUORESCENT;
 		calc_data->alpha = nv_photosensor_a4[ps_als->color];
 		calc_data->beta = nv_photosensor_b4[ps_als->color];
-	} else {
-		calc_data->src = LIGHT_SRC_MAX;
-		SENSOR_ERR_LOG("als_get_coef Unexpected.");
-		return -1;
 	}
 	return 0;
 }
@@ -408,6 +399,7 @@ static int als_calculate_data(READ_DATA_ALS_BUF data, PS_ALS_DATA *ps_als)
 	DEVICE_VAL *dev_val;
 	int result;
 	unsigned long temp = 0;
+	unsigned long weight_sum;
 
 	i = &ps_als->als_val.index;
 	calc_data = &ps_als->als_val.calc_data[*i];
@@ -428,7 +420,8 @@ static int als_calculate_data(READ_DATA_ALS_BUF data, PS_ALS_DATA *ps_als)
 		calc_data->ratio = 1 * ALS_EXP_OF_NV_TH;
 	else
 		calc_data->ratio =
-			(calc_data->als_output * ALS_EXP_OF_NV_TH) / calc_data->als1_output;
+			((unsigned long)calc_data->als_output * ALS_EXP_OF_NV_TH) /
+			calc_data->als1_output;
 
 	result = als_get_coef(calc_data, ps_als);
 	if (result) {
@@ -437,10 +430,13 @@ static int als_calculate_data(READ_DATA_ALS_BUF data, PS_ALS_DATA *ps_als)
 			prev = NUM_OF_ALS_VAL - 1;
 		calc_data->lux = ps_als->als_val.calc_data[prev].lux;
 	} else {
-		temp = ((calc_data->alpha * calc_data->als_output) +
-				  (calc_data->beta * calc_data->als1_output));
-		calc_data->lux =  temp / ALS_EXP_OF_NV_COEF;
+		temp = ((unsigned long)calc_data->alpha * calc_data->als_output) +
+		       ((unsigned long)calc_data->beta * calc_data->als1_output);
+		calc_data->lux = temp / ALS_EXP_OF_NV_COEF;
 	}
+
+	if (calc_data->lux > ALS_MAX_LUX_VAL)
+		calc_data->lux = ALS_MAX_LUX_VAL;
 
 	if (!calc_data->als1)
 		calc_data->lux = 0;
@@ -460,7 +456,11 @@ static int als_calculate_data(READ_DATA_ALS_BUF data, PS_ALS_DATA *ps_als)
 		}
 		ps_als->als_val.report_lux = temp / MVAVE_SAMPLING_NUM;
 	} else {
-		ps_als->als_val.report_lux = calc_data_h[0].lux;
+		temp = 0;
+		for (j = 0; j <= *i; j++)
+			temp += calc_data_h[j].lux * (j + 1);
+		weight_sum = ((unsigned long)(*i + 1) * (*i + 2)) / 2;
+		ps_als->als_val.report_lux = temp / weight_sum;
 	}
 
 	ps_als->als_val.index++;
