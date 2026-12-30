@@ -54,6 +54,7 @@ end	.req	x17
 
 ENTRY(__arch_copy_in_user)
 	uaccess_enable_not_uao x3, x4, x5
+	mov	x3, x0		/* dst = dstin for O(1) .fixup resume */
 	mov	srcin, x1
 	add	end, x0, x2
 #include "copy_template.S"
@@ -65,9 +66,9 @@ ENDPROC(__arch_copy_in_user)
 	.section .fixup,"ax"
 	.align	2
 9998:
-	/* Exact byte-by-byte fallback on user fault */
-	mov	dst, dstin
-	mov	src, srcin
+	/* Exact byte-by-byte fallback from last completed chunk (<= 128 B) */
+	sub	tmp1, dst, dstin
+	add	src, srcin, tmp1
 9997:
 	cmp	dst, end
 	b.hs	9996f

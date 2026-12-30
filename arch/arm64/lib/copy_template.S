@@ -138,11 +138,11 @@ tmp2	.req	x15
 	ldp_off	B_l, B_h, src, 16
 	ldp_off	C_l, C_h, src, 32
 	ldp_off	D_l, D_h, src, 48
-	add	src, src, #64
 	stp_off	A_l, A_h, dst, 0
 	stp_off	B_l, B_h, dst, 16
 	stp_off	C_l, C_h, dst, 32
 	stp_off	D_l, D_h, dst, 48
+	add	src, src, #64
 	add	dst, dst, #64
 	subs	count, count, #64
 	b.gt	.Lloop64
