@@ -205,12 +205,14 @@ static void swap_fn(struct work_struct *work)
 		total_reclaimed += rp.nr_reclaimed;
 		reclaimed_anon += rp.nr_reclaimed;
 nomap:
-		if (tsk_nomap_swap_sz)
-			nr_to_reclaim = tsk_nomap_swap_sz;
-		rp = reclaim_task_nomap(selected[si].p, nr_to_reclaim);
-		total_scan += rp.nr_scanned;
-		total_reclaimed += rp.nr_reclaimed;
-		reclaimed_nomap += rp.nr_reclaimed;
+		/* Skip redundant VMA walk when nomap swap pass is disabled. */
+		nr_to_reclaim = READ_ONCE(tsk_nomap_swap_sz);
+		if (nr_to_reclaim > 0) {
+			rp = reclaim_task_nomap(selected[si].p, nr_to_reclaim);
+			total_scan += rp.nr_scanned;
+			total_reclaimed += rp.nr_reclaimed;
+			reclaimed_nomap += rp.nr_reclaimed;
+		}
 
 		put_task_struct(selected[si].p);
 	}

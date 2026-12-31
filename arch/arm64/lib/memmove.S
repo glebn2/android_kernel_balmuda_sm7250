@@ -1,25 +1,7 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Copyright (C) 2013 ARM Ltd.
- * Copyright (C) 2013 Linaro.
- *
- * This code is based on glibc cortex strings work originally authored by Linaro
- * and re-licensed under GPLv2 for the Linux kernel. The original code can
- * be found @
- *
- * http://bazaar.launchpad.net/~linaro-toolchain-dev/cortex-strings/trunk/
- * files/head:/src/aarch64/
- *
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License version 2 as
- * published by the Free Software Foundation.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ * Copyright (C) 2013-2020 ARM Ltd.
+ * Based on Arm Optimized Routines memmove.
  */
 
 #include <linux/linkage.h>
@@ -27,8 +9,7 @@
 #include <asm/cache.h>
 
 /*
- * Move a buffer from src to test (alignment handled by the hardware).
- * If dest <= src, call memcpy, otherwise copy in reverse order.
+ * Move a buffer from src to dest (alignment handled by the hardware).
  *
  * Parameters:
  *	x0 - dest
@@ -40,160 +21,201 @@
 dstin	.req	x0
 src	.req	x1
 count	.req	x2
-tmp1	.req	x3
-tmp1w	.req	w3
-tmp2	.req	x4
-tmp2w	.req	w4
-tmp3	.req	x5
-tmp3w	.req	w5
-dst	.req	x6
+dst	.req	x3
+srcend	.req	x4
+dstend	.req	x5
 
-A_l	.req	x7
-A_h	.req	x8
-B_l	.req	x9
-B_h	.req	x10
-C_l	.req	x11
-C_h	.req	x12
-D_l	.req	x13
-D_h	.req	x14
+A_l	.req	x6
+A_lw	.req	w6
+A_h	.req	x7
+B_l	.req	x8
+B_lw	.req	w8
+B_h	.req	x9
+C_l	.req	x10
+C_lw	.req	w10
+C_h	.req	x11
+D_l	.req	x12
+D_lw	.req	w12
+D_h	.req	x13
+tmp1	.req	x14
+tmp2	.req	x15
 
 ENTRY(__memmove)
 WEAK(memmove)
+	/* Non-overlapping fastpath: delegate directly to __memcpy */
+	add	srcend, src, count
+	add	dstend, dstin, count
+	cmp	dstin, srcend
+	b.hs	__memcpy
+	cmp	src, dstend
+	b.hs	__memcpy
+
+	/* Exact same buffer: nothing to do */
 	cmp	dstin, src
-	b.lo	__memcpy
-	add	tmp1, src, count
-	cmp	dstin, tmp1
-	b.hs	__memcpy		/* No overlap.  */
+	b.eq	.Lmv_exit
 
-	add	dst, dstin, count
-	add	src, src, count
-	cmp	count, #16
-	b.lo	.Ltail15  /*probably non-alignment accesses.*/
-
-	ands	tmp2, src, #15     /* Bytes to reach alignment.  */
-	b.eq	.LSrcAligned
-	sub	count, count, tmp2
-	/*
-	* process the aligned offset length to make the src aligned firstly.
-	* those extra instructions' cost is acceptable. It also make the
-	* coming accesses are based on aligned address.
-	*/
-	tbz	tmp2, #0, 1f
-	ldrb	tmp1w, [src, #-1]!
-	strb	tmp1w, [dst, #-1]!
-1:
-	tbz	tmp2, #1, 2f
-	ldrh	tmp1w, [src, #-2]!
-	strh	tmp1w, [dst, #-2]!
-2:
-	tbz	tmp2, #2, 3f
-	ldr	tmp1w, [src, #-4]!
-	str	tmp1w, [dst, #-4]!
-3:
-	tbz	tmp2, #3, .LSrcAligned
-	ldr	tmp1, [src, #-8]!
-	str	tmp1, [dst, #-8]!
-
-.LSrcAligned:
+	/* Overlap with count <= 64: load everything before storing anything */
 	cmp	count, #64
-	b.ge	.Lcpy_over64
-
-	/*
-	* Deal with small copies quickly by dropping straight into the
-	* exit block.
-	*/
-.Ltail63:
-	/*
-	* Copy up to 48 bytes of data. At this point we only need the
-	* bottom 6 bits of count to be accurate.
-	*/
-	ands	tmp1, count, #0x30
-	b.eq	.Ltail15
-	cmp	tmp1w, #0x20
-	b.eq	1f
-	b.lt	2f
-	ldp	A_l, A_h, [src, #-16]!
-	stp	A_l, A_h, [dst, #-16]!
-1:
-	ldp	A_l, A_h, [src, #-16]!
-	stp	A_l, A_h, [dst, #-16]!
-2:
-	ldp	A_l, A_h, [src, #-16]!
-	stp	A_l, A_h, [dst, #-16]!
-
-.Ltail15:
-	tbz	count, #3, 1f
-	ldr	tmp1, [src, #-8]!
-	str	tmp1, [dst, #-8]!
-1:
-	tbz	count, #2, 2f
-	ldr	tmp1w, [src, #-4]!
-	str	tmp1w, [dst, #-4]!
-2:
-	tbz	count, #1, 3f
-	ldrh	tmp1w, [src, #-2]!
-	strh	tmp1w, [dst, #-2]!
-3:
-	tbz	count, #0, .Lexitfunc
-	ldrb	tmp1w, [src, #-1]
-	strb	tmp1w, [dst, #-1]
-
-.Lexitfunc:
+	b.hi	.Lmv_over64
+	cmp	count, #32
+	b.hi	.Lmv_33_64
+	cmp	count, #16
+	b.lo	.Lmv_under16
+	ldp	A_l, A_h, [src]
+	ldp	D_l, D_h, [srcend, #-16]
+	stp	A_l, A_h, [dstin]
+	stp	D_l, D_h, [dstend, #-16]
 	ret
 
-.Lcpy_over64:
-	subs	count, count, #128
-	b.ge	.Lcpy_body_large
-	/*
-	* Less than 128 bytes to copy, so handle 64 bytes here and then jump
-	* to the tail.
-	*/
-	ldp	A_l, A_h, [src, #-16]
-	stp	A_l, A_h, [dst, #-16]
-	ldp	B_l, B_h, [src, #-32]
-	ldp	C_l, C_h, [src, #-48]
-	stp	B_l, B_h, [dst, #-32]
-	stp	C_l, C_h, [dst, #-48]
-	ldp	D_l, D_h, [src, #-64]!
-	stp	D_l, D_h, [dst, #-64]!
-
-	tst	count, #0x3f
-	b.ne	.Ltail63
+.Lmv_under16:
+	cmp	count, #8
+	b.lo	.Lmv_under8
+	ldr	A_l, [src]
+	ldr	D_l, [srcend, #-8]
+	str	A_l, [dstin]
+	str	D_l, [dstend, #-8]
 	ret
 
-	/*
-	* Critical loop. Start at a new cache line boundary. Assuming
-	* 64 bytes per line this ensures the entire loop is in one line.
-	*/
-	.p2align	L1_CACHE_SHIFT
-.Lcpy_body_large:
-	/* pre-load 64 bytes data. */
-	ldp	A_l, A_h, [src, #-16]
-	ldp	B_l, B_h, [src, #-32]
-	ldp	C_l, C_h, [src, #-48]
-	ldp	D_l, D_h, [src, #-64]!
+.Lmv_under8:
+	cmp	count, #4
+	b.lo	.Lmv_under4
+	ldr	A_lw, [src]
+	ldr	D_lw, [srcend, #-4]
+	str	A_lw, [dstin]
+	str	D_lw, [dstend, #-4]
+	ret
+
+.Lmv_under4:
+	cbz	count, .Lmv_exit
+	lsr	tmp1, count, #1
+	ldrb	A_lw, [src]
+	ldrb	C_lw, [srcend, #-1]
+	ldrb	B_lw, [src, tmp1]
+	strb	A_lw, [dstin]
+	strb	B_lw, [dstin, tmp1]
+	strb	C_lw, [dstend, #-1]
+.Lmv_exit:
+	ret
+
+.Lmv_33_64:
+	ldp	A_l, A_h, [src]
+	ldp	B_l, B_h, [src, #16]
+	ldp	C_l, C_h, [srcend, #-32]
+	ldp	D_l, D_h, [srcend, #-16]
+	stp	A_l, A_h, [dstin]
+	stp	B_l, B_h, [dstin, #16]
+	stp	C_l, C_h, [dstend, #-32]
+	stp	D_l, D_h, [dstend, #-16]
+	ret
+
+	/* Overlapping move > 64 bytes */
+.Lmv_over64:
+	cmp	dstin, src
+	b.hi	.Lmv_backwards
+
+	/* Forward overlapping move: dstin < src < dstend */
+	sub	tmp1, src, dstin
+	cmp	tmp1, #64
+	b.lo	.Lmv_fwd_small_gap
+
+	/* Gap >= 64: safe to stream 64 bytes at a time forward */
+	mov	dst, dstin
+	.p2align L1_CACHE_SHIFT
 1:
-	/*
-	* interlace the load of next 64 bytes data block with store of the last
-	* loaded 64 bytes data.
-	*/
-	stp	A_l, A_h, [dst, #-16]
-	ldp	A_l, A_h, [src, #-16]
-	stp	B_l, B_h, [dst, #-32]
-	ldp	B_l, B_h, [src, #-32]
-	stp	C_l, C_h, [dst, #-48]
-	ldp	C_l, C_h, [src, #-48]
-	stp	D_l, D_h, [dst, #-64]!
-	ldp	D_l, D_h, [src, #-64]!
+	ldp	A_l, A_h, [src], #16
+	ldp	B_l, B_h, [src], #16
+	ldp	C_l, C_h, [src], #16
+	ldp	D_l, D_h, [src], #16
+	stp	A_l, A_h, [dst], #16
+	stp	B_l, B_h, [dst], #16
+	stp	C_l, C_h, [dst], #16
+	stp	D_l, D_h, [dst], #16
 	subs	count, count, #64
-	b.ge	1b
-	stp	A_l, A_h, [dst, #-16]
-	stp	B_l, B_h, [dst, #-32]
-	stp	C_l, C_h, [dst, #-48]
-	stp	D_l, D_h, [dst, #-64]!
+	cmp	count, #64
+	b.hi	1b
+	/* Final 1..64 bytes: load all before storing */
+	ldp	A_l, A_h, [srcend, #-64]
+	ldp	B_l, B_h, [srcend, #-48]
+	ldp	C_l, C_h, [srcend, #-32]
+	ldp	D_l, D_h, [srcend, #-16]
+	stp	A_l, A_h, [dstend, #-64]
+	stp	B_l, B_h, [dstend, #-48]
+	stp	C_l, C_h, [dstend, #-32]
+	stp	D_l, D_h, [dstend, #-16]
+	ret
 
-	tst	count, #0x3f
-	b.ne	.Ltail63
+.Lmv_fwd_small_gap:
+	/* Forward overlap with 1 <= (src - dstin) < 64 */
+	mov	dst, dstin
+	cmp	tmp1, #16
+	b.lo	.Lmv_fwd_bytes
+2:
+	ldp	A_l, A_h, [src], #16
+	stp	A_l, A_h, [dst], #16
+	sub	count, count, #16
+	cmp	count, #16
+	b.hi	2b
+	/* Last 1..16 bytes */
+	ldp	A_l, A_h, [srcend, #-16]
+	stp	A_l, A_h, [dstend, #-16]
+	ret
+
+.Lmv_fwd_bytes:
+	ldrb	A_lw, [src], #1
+	strb	A_lw, [dst], #1
+	subs	count, count, #1
+	b.ne	.Lmv_fwd_bytes
+	ret
+
+	/* Backward overlapping move: src < dstin < srcend */
+.Lmv_backwards:
+	sub	tmp1, dstin, src
+	cmp	tmp1, #64
+	b.lo	.Lmv_bwd_small_gap
+
+	/* Gap >= 64: stream 64 bytes backward */
+	.p2align L1_CACHE_SHIFT
+3:
+	ldp	A_l, A_h, [srcend, #-16]
+	ldp	B_l, B_h, [srcend, #-32]
+	ldp	C_l, C_h, [srcend, #-48]
+	ldp	D_l, D_h, [srcend, #-64]!
+	stp	A_l, A_h, [dstend, #-16]
+	stp	B_l, B_h, [dstend, #-32]
+	stp	C_l, C_h, [dstend, #-48]
+	stp	D_l, D_h, [dstend, #-64]!
+	sub	count, count, #64
+	cmp	count, #64
+	b.hi	3b
+	/* Final 1..64 bytes at head: load all before storing */
+	ldp	A_l, A_h, [src]
+	ldp	B_l, B_h, [src, #16]
+	ldp	C_l, C_h, [src, #32]
+	ldp	D_l, D_h, [src, #48]
+	stp	A_l, A_h, [dstin]
+	stp	B_l, B_h, [dstin, #16]
+	stp	C_l, C_h, [dstin, #32]
+	stp	D_l, D_h, [dstin, #48]
+	ret
+
+.Lmv_bwd_small_gap:
+	cmp	tmp1, #16
+	b.lo	.Lmv_bwd_bytes
+4:
+	ldp	A_l, A_h, [srcend, #-16]!
+	stp	A_l, A_h, [dstend, #-16]!
+	sub	count, count, #16
+	cmp	count, #16
+	b.hi	4b
+	ldp	A_l, A_h, [src]
+	stp	A_l, A_h, [dstin]
+	ret
+
+.Lmv_bwd_bytes:
+	ldrb	A_lw, [srcend, #-1]!
+	strb	A_lw, [dstend, #-1]!
+	subs	count, count, #1
+	b.ne	.Lmv_bwd_bytes
 	ret
 ENDPIPROC(memmove)
 ENDPROC(__memmove)

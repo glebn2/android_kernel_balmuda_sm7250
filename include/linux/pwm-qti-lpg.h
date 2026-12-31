@@ -7,7 +7,7 @@
 struct pwm_device;
 
 #define QPNP_LPG_LUT_MAX_VAL	511
-#define QPNP_LPG_LUT_MAX_SLOTS	48
+#define QPNP_LPG_LUT_MAX_SLOTS	49
 
 struct qpnp_lpg_lut_params {
 	u8		lo_idx;
@@ -18,6 +18,7 @@ struct qpnp_lpg_lut_params {
 	bool		ramp_dir_low_to_hi;
 	bool		pattern_repeat;
 	bool		toggle;
+	u8		pwm_size;
 	const u32	*pattern;
 	u32		pattern_length;
 };

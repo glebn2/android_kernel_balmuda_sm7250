@@ -1266,7 +1266,7 @@ int qpnp_lpg_set_custom_lut(struct pwm_device *pwm,
 	struct qpnp_lpg_channel *lpg;
 	struct qpnp_lpg_lut *lut;
 	u8 addr, lsb, msb;
-	u32 i, v;
+	u32 i, v, max_v;
 	int rc = 0;
 
 	if (!pwm || !pwm->chip || !params || !params->pattern ||
@@ -1285,8 +1285,9 @@ int qpnp_lpg_set_custom_lut(struct pwm_device *pwm,
 	addr = REG_LPG_LUT_0_LSB + params->lo_idx * 2;
 	for (i = 0; i < params->pattern_length; i++) {
 		v = params->pattern[i];
-		if (v > QPNP_LPG_LUT_MAX_VAL)
-			v = QPNP_LPG_LUT_MAX_VAL;
+		max_v = (params->pwm_size == 6) ? 63 : QPNP_LPG_LUT_MAX_VAL;
+		if (v > max_v)
+			v = max_v;
 		lsb = v & 0xff;
 		msb = (v >> 8) & LPG_LUT_VALUE_MSB_MASK;
 		rc = qpnp_lut_write(lut, addr++, lsb);
@@ -1312,6 +1313,72 @@ unlock:
 	lpg->ramp_config.pattern_length = params->pattern_length;
 	lpg->lut_written = true;
 	lpg->custom_lut = true;
+
+	if (params->pwm_size == 6 || params->pwm_size == 9) {
+		u8 sz_shift = (lpg->subtype == SUBTYPE_PWM) ?
+			LPG_PWM_SIZE_PWM_SHIFT : LPG_PWM_SIZE_LPG_SHIFT;
+		u8 sz_mask = (lpg->subtype == SUBTYPE_PWM) ?
+			LPG_PWM_SIZE_PWM_MASK : LPG_PWM_SIZE_LPG_MASK;
+		u8 sz_idx = (params->pwm_size == 6) ? 0 : 1;
+		int base_exp, clk_idx, prediv_idx, exp_idx;
+		u8 r_sz = 0, r_exp = 0;
+
+		if (lpg->pwm_config.pwm_size == 0) {
+			u64 init_period = pwm_get_period_extend(pwm);
+
+			if (!init_period)
+				init_period = NSEC_PER_MSEC;
+			__qpnp_lpg_calc_pwm_period(init_period,
+						   &lpg->pwm_config);
+		}
+
+		base_exp = __find_index_in_array(lpg->pwm_config.clk_exp,
+			pwm_exponent, ARRAY_SIZE(pwm_exponent));
+		clk_idx = __find_index_in_array(lpg->pwm_config.pwm_clk,
+			clk_freq_hz, ARRAY_SIZE(clk_freq_hz));
+		prediv_idx = __find_index_in_array(lpg->pwm_config.prediv,
+			clk_prediv, ARRAY_SIZE(clk_prediv));
+		if (base_exp < 0)
+			base_exp = 0;
+		if (params->pwm_size == 6 && lpg->pwm_config.pwm_size == 9)
+			exp_idx = min_t(int, base_exp + 3, NUM_PWM_EXP - 1);
+		else if (params->pwm_size == 9 && lpg->pwm_config.pwm_size == 6)
+			exp_idx = max_t(int, base_exp - 3, 0);
+		else
+			exp_idx = base_exp;
+
+		if (clk_idx >= 0 && prediv_idx >= 0) {
+			rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_SIZE_CLK,
+				sz_mask | LPG_PWM_CLK_FREQ_SEL_MASK,
+				(sz_idx << sz_shift) | (clk_idx + 1));
+			if (rc < 0)
+				return rc;
+			rc = qpnp_lpg_masked_write(lpg,
+				REG_LPG_PWM_FREQ_PREDIV_CLK,
+				LPG_PWM_FREQ_PREDIV_MASK |
+				LPG_PWM_FREQ_EXPONENT_MASK,
+				(prediv_idx << LPG_PWM_FREQ_PREDIV_SHIFT) |
+				exp_idx);
+			if (rc < 0)
+				return rc;
+		} else {
+			rc = qpnp_lpg_masked_write(lpg, REG_LPG_PWM_SIZE_CLK,
+				sz_mask, sz_idx << sz_shift);
+			if (rc < 0)
+				return rc;
+			rc = qpnp_lpg_masked_write(lpg,
+				REG_LPG_PWM_FREQ_PREDIV_CLK,
+				LPG_PWM_FREQ_EXPONENT_MASK, exp_idx);
+			if (rc < 0)
+				return rc;
+		}
+		qpnp_lpg_read(lpg, REG_LPG_PWM_SIZE_CLK, &r_sz);
+		qpnp_lpg_read(lpg, REG_LPG_PWM_FREQ_PREDIV_CLK, &r_exp);
+		dev_dbg(lpg->chip->dev,
+			"lpg%u lut pwm_size=%u (sub=0x%02x) sz_clk=0x%02x prediv_clk=0x%02x\n",
+			lpg->lpg_idx, params->pwm_size, lpg->subtype,
+			r_sz, r_exp);
+	}
 
 	return qpnp_lpg_set_ramp_config(lpg);
 }
@@ -1342,8 +1409,7 @@ static int qpnp_lpg_pwm_enable(struct pwm_chip *pwm_chip,
 		}
 	}
 
-	rc = qpnp_lpg_set_glitch_removal(lpg, false);
-//	rc = qpnp_lpg_set_glitch_removal(lpg, true);
+	rc = qpnp_lpg_set_glitch_removal(lpg, true);
 	if (rc < 0) {
 		dev_err(lpg->chip->dev, "Enable glitch-removal failed, rc=%d\n",
 							rc);

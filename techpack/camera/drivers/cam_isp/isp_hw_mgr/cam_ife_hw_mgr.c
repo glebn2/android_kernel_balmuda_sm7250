@@ -5684,6 +5684,11 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 
 		bw_config_size = sizeof(struct cam_isp_bw_config) + ((bw_config_u->num_rdi-1)*
 					sizeof(struct cam_isp_bw_vote));
+		if (blob_size < bw_config_size) {
+			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %zu",
+				blob_size, bw_config_size);
+			return -EINVAL;
+		}
 
 		rc = cam_common_mem_kdup((void **)&bw_config, bw_config_u, bw_config_size);
 		if (rc) {
@@ -5733,8 +5738,18 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		prepare_hw_data = (struct cam_isp_prepare_hw_update_data  *)
 			prepare->priv;
 
+		if (bw_config_size > sizeof(prepare_hw_data->bw_config[0])) {
+			CAM_ERR(CAM_ISP, "bw_config_size %zu exceeds %zu",
+				bw_config_size,
+				sizeof(prepare_hw_data->bw_config[0]));
+			cam_common_mem_free(bw_config);
+			return -EINVAL;
+		}
+
+		memset(&prepare_hw_data->bw_config[bw_config->usage_type],
+			0, sizeof(prepare_hw_data->bw_config[0]));
 		memcpy(&prepare_hw_data->bw_config[bw_config->usage_type],
-			bw_config, sizeof(prepare_hw_data->bw_config[0]));
+			bw_config, bw_config_size);
 		prepare_hw_data->bw_config_version = CAM_ISP_BW_CONFIG_V1;
 		prepare_hw_data->bw_config_valid[bw_config->usage_type] = true;
 		cam_common_mem_free(bw_config);
@@ -5762,6 +5777,11 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 
 		bw_config_size = sizeof(struct cam_isp_bw_config_v2) + ((bw_config_u->num_paths-1)*
 					sizeof(struct cam_axi_per_path_bw_vote));
+		if (blob_size < bw_config_size) {
+			CAM_ERR(CAM_ISP, "Invalid blob size %u expected %zu",
+				blob_size, bw_config_size);
+			return -EINVAL;
+		}
 
 		rc = cam_common_mem_kdup((void **)&bw_config, bw_config_u, bw_config_size);
 		if (rc) {
@@ -5815,12 +5835,17 @@ static int cam_isp_packet_generic_blob_handler(void *user_data,
 		prepare_hw_data = (struct cam_isp_prepare_hw_update_data  *)
 			prepare->priv;
 
+		if (bw_config_size > sizeof(prepare_hw_data->bw_config_v2[0])) {
+			CAM_ERR(CAM_ISP, "bw_config_size %zu exceeds %zu",
+				bw_config_size,
+				sizeof(prepare_hw_data->bw_config_v2[0]));
+			cam_common_mem_free(bw_config);
+			return -EINVAL;
+		}
+
 		memset(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			0, sizeof(
 			prepare_hw_data->bw_config_v2[bw_config->usage_type]));
-		bw_config_size = sizeof(struct cam_isp_bw_config_internal_v2) +
-			((bw_config->num_paths - 1) *
-			sizeof(struct cam_axi_per_path_bw_vote));
 		memcpy(&prepare_hw_data->bw_config_v2[bw_config->usage_type],
 			bw_config, bw_config_size);
 

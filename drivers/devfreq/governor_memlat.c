@@ -446,6 +446,7 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 	u32 data;
 	struct core_dev_map *tbl;
 	int ret;
+	const char *nname;
 
 	if (!of_node)
 		of_node = dev->of_node;
@@ -479,6 +480,26 @@ static struct core_dev_map *init_core_dev_map(struct device *dev,
 				tbl[i].target_freq);
 	}
 	tbl[i].core_mhz = 0;
+
+	/*
+	 * SM7250-AA core-dev-table fixup: stock DTB carries 768G/865 CPU ceilings
+	 * (2342 / 2707 / 3000 MHz) that exceed CPU6 (2208 MHz) and CPU7 (2304 MHz),
+	 * permanently locking out 1516.8 MHz L3, 16265 LLCC, and 6881/7980 DDR votes.
+	 */
+	nname = of_node->name ? of_node->name : "";
+	if (nf >= 2 && strstr(nname, "cpu6-")) {
+		if (tbl[nf - 1].core_mhz > 2208) {
+			if (tbl[nf - 2].core_mhz > 2092)
+				tbl[nf - 2].core_mhz = 2092;
+			tbl[nf - 1].core_mhz = 2208;
+		}
+	} else if (nf >= 2 && strstr(nname, "cpu7-")) {
+		if (tbl[nf - 1].core_mhz > 2304) {
+			if (tbl[nf - 2].core_mhz > 2188)
+				tbl[nf - 2].core_mhz = 2188;
+			tbl[nf - 1].core_mhz = 2304;
+		}
+	}
 
 	return tbl;
 }

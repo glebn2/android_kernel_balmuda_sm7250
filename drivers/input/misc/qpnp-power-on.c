@@ -512,6 +512,7 @@ static int qpnp_pon_reset_config(struct qpnp_pon *pon,
 	int rc;
 	bool disable = false;
 	u16 rst_en_reg;
+	unsigned int ctl_val = 0, en_val = 0;
 
 	if (pon->pon_ver == QPNP_PON_GEN1_V1)
 		rst_en_reg = QPNP_PON_PS_HOLD_RST_CTL(pon);
@@ -568,6 +569,23 @@ static int qpnp_pon_reset_config(struct qpnp_pon *pon,
 				   QPNP_PON_RESET_EN);
 	if (rc)
 		return rc;
+
+	/* Allow RESET_EN to latch across sleep clock cycles before PS_HOLD drop. */
+	udelay(500);
+
+	rc = qpnp_pon_read(pon, QPNP_PON_PS_HOLD_RST_CTL(pon), &ctl_val);
+	if (rc)
+		return rc;
+	rc = qpnp_pon_read(pon, rst_en_reg, &en_val);
+	if (rc)
+		return rc;
+	if ((ctl_val & QPNP_PON_POWER_OFF_MASK) != type ||
+	    !(en_val & QPNP_PON_RESET_EN)) {
+		dev_err(pon->dev,
+			"ps_hold readback mismatch: ctl=0x%02x (exp 0x%02x) en=0x%02x\n",
+			ctl_val, type, en_val);
+		return -EIO;
+	}
 
 	dev_dbg(pon->dev, "ps_hold power off type = 0x%02X\n", type);
 

@@ -165,6 +165,7 @@ struct egistec_data {
 	struct list_head device_entry;
 	/* buffer is NULL unless this device is open (users > 0) */
 	struct mutex buf_lock;
+	struct mutex power_lock;
 	unsigned users;
 	u8 *buffer;
 	unsigned int irqPin;	    /* interrupt GPIO pin number */
@@ -181,6 +182,8 @@ struct egistec_data {
 	bool pwr_by_gpio;
 	bool ext_vdd_source;
 	bool power_enable;
+	bool irq_wake_enabled;
+	bool irq_suspended_by_pwroff;
 #if defined(FP_DRM)
 	bool finger_down_present;
 	int screen_onoff;

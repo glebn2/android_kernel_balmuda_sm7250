@@ -183,14 +183,15 @@ enum binder_stat_types {
 	BINDER_STAT_NODE,
 	BINDER_STAT_REF,
 	BINDER_STAT_DEATH,
+	BINDER_STAT_FREEZE,
 	BINDER_STAT_TRANSACTION,
 	BINDER_STAT_TRANSACTION_COMPLETE,
 	BINDER_STAT_COUNT
 };
 
 struct binder_stats {
-	atomic_t br[_IOC_NR(BR_ONEWAY_SPAM_SUSPECT) + 1];
-	atomic_t bc[_IOC_NR(BC_REPLY_SG) + 1];
+	atomic_t br[_IOC_NR(BR_CLEAR_FREEZE_NOTIFICATION_DONE) + 1];
+	atomic_t bc[_IOC_NR(BC_FREEZE_NOTIFICATION_DONE) + 1];
 	atomic_t obj_created[BINDER_STAT_COUNT];
 	atomic_t obj_deleted[BINDER_STAT_COUNT];
 };
@@ -249,6 +250,8 @@ struct binder_work {
 		BINDER_WORK_DEAD_BINDER,
 		BINDER_WORK_DEAD_BINDER_AND_CLEAR,
 		BINDER_WORK_CLEAR_DEATH_NOTIFICATION,
+		BINDER_WORK_FROZEN_BINDER,
+		BINDER_WORK_CLEAR_FREEZE_NOTIFICATION,
 	} type;
 };
 
@@ -370,6 +373,14 @@ struct binder_ref_death {
 	binder_uintptr_t cookie;
 };
 
+struct binder_ref_freeze {
+	struct binder_work work;
+	binder_uintptr_t cookie;
+	bool is_frozen:1;
+	bool sent:1;
+	bool resend:1;
+};
+
 /**
  * struct binder_ref_data - binder_ref counts and id
  * @debug_id:        unique ID for the ref
@@ -418,6 +429,7 @@ struct binder_ref {
 	struct binder_proc *proc;
 	struct binder_node *node;
 	struct binder_ref_death *death;
+	struct binder_ref_freeze *freeze;
 };
 
 enum binder_deferred_state {
@@ -545,6 +557,7 @@ struct binder_proc {
 	struct list_head todo;
 	struct binder_stats stats;
 	struct list_head delivered_death;
+	struct list_head delivered_freeze;
 	u32 max_threads;
 	int requested_threads;
 	int requested_threads_started;
@@ -1811,6 +1824,14 @@ static void binder_cleanup_ref_olocked(struct binder_ref *ref)
 		binder_dequeue_work(ref->proc, &ref->death->work);
 		binder_stats_deleted(BINDER_STAT_DEATH);
 	}
+	if (ref->freeze) {
+		binder_debug(BINDER_DEBUG_DEAD_BINDER,
+			     "%d delete ref %d desc %d has freeze notification\n",
+			      ref->proc->pid, ref->data.debug_id,
+			      ref->data.desc);
+		binder_dequeue_work(ref->proc, &ref->freeze->work);
+		binder_stats_deleted(BINDER_STAT_FREEZE);
+	}
 	binder_stats_deleted(BINDER_STAT_REF);
 }
 
@@ -1938,6 +1959,7 @@ static void binder_free_ref(struct binder_ref *ref)
 	if (ref->node)
 		binder_free_node(ref->node);
 	kfree(ref->death);
+	kfree(ref->freeze);
 	kfree(ref);
 }
 
@@ -4250,6 +4272,190 @@ static int binder_thread_write(struct binder_proc *proc,
 			}
 			binder_inner_proc_unlock(proc);
 		} break;
+		case BC_REQUEST_FREEZE_NOTIFICATION: {
+			uint32_t target;
+			binder_uintptr_t cookie;
+			struct binder_ref *ref;
+			struct binder_ref_freeze *freeze;
+			bool is_frozen = false;
+
+			if (get_user(target, (uint32_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(uint32_t);
+			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(binder_uintptr_t);
+
+			freeze = kzalloc(sizeof(*freeze), GFP_KERNEL);
+			if (!freeze) {
+				WARN_ON(thread->return_error.cmd != BR_OK);
+				thread->return_error.cmd = BR_ERROR;
+				binder_enqueue_thread_work(
+					thread, &thread->return_error.work);
+				binder_debug(
+					BINDER_DEBUG_FAILED_TRANSACTION,
+					"%d:%d BC_REQUEST_FREEZE_NOTIFICATION failed\n",
+					proc->pid, thread->pid);
+				break;
+			}
+
+			binder_proc_lock(proc);
+			ref = binder_get_ref_olocked(proc, target, false);
+			if (!ref) {
+				binder_user_error(
+					"%d:%d BC_REQUEST_FREEZE_NOTIFICATION invalid ref %d\n",
+					proc->pid, thread->pid, target);
+				binder_proc_unlock(proc);
+				kfree(freeze);
+				break;
+			}
+
+			binder_node_lock(ref->node);
+			if (ref->freeze) {
+				binder_user_error(
+					"%d:%d BC_REQUEST_FREEZE_NOTIFICATION freeze notification already set\n",
+					proc->pid, thread->pid);
+				binder_node_unlock(ref->node);
+				binder_proc_unlock(proc);
+				kfree(freeze);
+				break;
+			}
+
+			if (ref->node->proc) {
+				binder_inner_proc_lock(ref->node->proc);
+				is_frozen = ref->node->proc->is_frozen;
+				binder_inner_proc_unlock(ref->node->proc);
+			}
+
+			binder_stats_created(BINDER_STAT_FREEZE);
+			INIT_LIST_HEAD(&freeze->work.entry);
+			freeze->cookie = cookie;
+			freeze->work.type = BINDER_WORK_FROZEN_BINDER;
+			freeze->is_frozen = is_frozen;
+			ref->freeze = freeze;
+
+			binder_inner_proc_lock(proc);
+			binder_enqueue_work_ilocked(&freeze->work, &proc->todo);
+			binder_wakeup_proc_ilocked(proc);
+			binder_inner_proc_unlock(proc);
+
+			binder_node_unlock(ref->node);
+			binder_proc_unlock(proc);
+		} break;
+		case BC_CLEAR_FREEZE_NOTIFICATION: {
+			uint32_t target;
+			binder_uintptr_t cookie;
+			struct binder_ref *ref;
+			struct binder_ref_freeze *freeze;
+
+			if (get_user(target, (uint32_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(uint32_t);
+			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(binder_uintptr_t);
+
+			binder_proc_lock(proc);
+			ref = binder_get_ref_olocked(proc, target, false);
+			if (!ref) {
+				binder_user_error(
+					"%d:%d BC_CLEAR_FREEZE_NOTIFICATION invalid ref %d\n",
+					proc->pid, thread->pid, target);
+				binder_proc_unlock(proc);
+				break;
+			}
+
+			binder_node_lock(ref->node);
+			if (!ref->freeze) {
+				binder_user_error(
+					"%d:%d BC_CLEAR_FREEZE_NOTIFICATION freeze notification not active\n",
+					proc->pid, thread->pid);
+				binder_node_unlock(ref->node);
+				binder_proc_unlock(proc);
+				break;
+			}
+			freeze = ref->freeze;
+			if (freeze->cookie != cookie) {
+				binder_user_error(
+					"%d:%d BC_CLEAR_FREEZE_NOTIFICATION cookie mismatch %016llx != %016llx\n",
+					proc->pid, thread->pid,
+					(u64)freeze->cookie, (u64)cookie);
+				binder_node_unlock(ref->node);
+				binder_proc_unlock(proc);
+				break;
+			}
+			ref->freeze = NULL;
+
+			binder_inner_proc_lock(proc);
+			freeze->work.type = BINDER_WORK_CLEAR_FREEZE_NOTIFICATION;
+			freeze->resend = false;
+			if (list_empty(&freeze->work.entry)) {
+				if (thread->looper &
+				    (BINDER_LOOPER_STATE_REGISTERED |
+				     BINDER_LOOPER_STATE_ENTERED))
+					binder_enqueue_thread_work_ilocked(
+						thread, &freeze->work);
+				else {
+					binder_enqueue_work_ilocked(
+						&freeze->work, &proc->todo);
+					binder_wakeup_proc_ilocked(proc);
+				}
+			}
+			binder_inner_proc_unlock(proc);
+
+			binder_node_unlock(ref->node);
+			binder_proc_unlock(proc);
+		} break;
+		case BC_FREEZE_NOTIFICATION_DONE: {
+			struct binder_work *w;
+			binder_uintptr_t cookie;
+			struct binder_ref_freeze *freeze = NULL;
+
+			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(cookie);
+
+			binder_inner_proc_lock(proc);
+			list_for_each_entry(w, &proc->delivered_freeze, entry) {
+				struct binder_ref_freeze *tmp_freeze =
+					container_of(w,
+						     struct binder_ref_freeze,
+						     work);
+
+				if (tmp_freeze->cookie == cookie) {
+					freeze = tmp_freeze;
+					break;
+				}
+			}
+			if (!freeze) {
+				binder_user_error(
+					"%d:%d BC_FREEZE_NOTIFICATION_DONE %016llx not found\n",
+					proc->pid, thread->pid, (u64)cookie);
+				binder_inner_proc_unlock(proc);
+				break;
+			}
+			binder_dequeue_work_ilocked(&freeze->work);
+			freeze->sent = false;
+			if (freeze->work.type == BINDER_WORK_CLEAR_FREEZE_NOTIFICATION) {
+				if (thread->looper &
+				    (BINDER_LOOPER_STATE_REGISTERED |
+				     BINDER_LOOPER_STATE_ENTERED))
+					binder_enqueue_thread_work_ilocked(
+						thread, &freeze->work);
+				else {
+					binder_enqueue_work_ilocked(
+						&freeze->work, &proc->todo);
+					binder_wakeup_proc_ilocked(proc);
+				}
+			} else if (freeze->resend) {
+				freeze->resend = false;
+				freeze->work.type = BINDER_WORK_FROZEN_BINDER;
+				binder_enqueue_work_ilocked(
+					&freeze->work, &proc->todo);
+				binder_wakeup_proc_ilocked(proc);
+			}
+			binder_inner_proc_unlock(proc);
+		} break;
 
 		default:
 			pr_err("%d:%d unknown command %d\n",
@@ -4585,6 +4791,47 @@ retry:
 			if (cmd == BR_DEAD_BINDER)
 				goto done; /* DEAD_BINDER notifications can cause transactions */
 		} break;
+		case BINDER_WORK_FROZEN_BINDER: {
+			struct binder_ref_freeze *freeze;
+			struct binder_frozen_state_info info;
+
+			freeze = container_of(w, struct binder_ref_freeze, work);
+			info.is_frozen = freeze->is_frozen;
+			info.cookie = freeze->cookie;
+			info.reserved = 0;
+			freeze->sent = true;
+			binder_enqueue_work_ilocked(w, &proc->delivered_freeze);
+			binder_inner_proc_unlock(proc);
+
+			if (put_user(BR_FROZEN_BINDER, (uint32_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(uint32_t);
+			if (copy_to_user(ptr, &info, sizeof(info)))
+				return -EFAULT;
+			ptr += sizeof(info);
+			binder_stat_br(proc, thread, BR_FROZEN_BINDER);
+			goto done; /* FROZEN_BINDER notifications can cause transactions */
+		} break;
+		case BINDER_WORK_CLEAR_FREEZE_NOTIFICATION: {
+			struct binder_ref_freeze *freeze;
+			binder_uintptr_t cookie;
+
+			freeze = container_of(w, struct binder_ref_freeze, work);
+			cookie = freeze->cookie;
+			binder_inner_proc_unlock(proc);
+			kfree(freeze);
+			binder_stats_deleted(BINDER_STAT_FREEZE);
+
+			if (put_user(BR_CLEAR_FREEZE_NOTIFICATION_DONE,
+				     (uint32_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(uint32_t);
+			if (put_user(cookie, (binder_uintptr_t __user *)ptr))
+				return -EFAULT;
+			ptr += sizeof(binder_uintptr_t);
+			binder_stat_br(proc, thread,
+				       BR_CLEAR_FREEZE_NOTIFICATION_DONE);
+		} break;
 		}
 
 		if (!t)
@@ -4758,6 +5005,16 @@ static void binder_release_work(struct binder_proc *proc,
 				(u64)death->cookie);
 			kfree(death);
 			binder_stats_deleted(BINDER_STAT_DEATH);
+		} break;
+		case BINDER_WORK_CLEAR_FREEZE_NOTIFICATION: {
+			struct binder_ref_freeze *freeze;
+
+			freeze = container_of(w, struct binder_ref_freeze, work);
+			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
+				"undelivered freeze notification, %016llx\n",
+				(u64)freeze->cookie);
+			kfree(freeze);
+			binder_stats_deleted(BINDER_STAT_FREEZE);
 		} break;
 		case BINDER_WORK_NODE:
 			break;
@@ -5162,17 +5419,109 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 	return false;
 }
 
+static void binder_add_freeze_work(struct binder_proc *proc)
+{
+	struct rb_node *n;
+	struct binder_node *node;
+	binder_uintptr_t last_ptr = 0;
+	bool has_last = false;
+
+	binder_inner_proc_lock(proc);
+	while (!proc->is_dead) {
+		struct binder_ref *ref;
+		bool is_frozen;
+
+		node = NULL;
+		if (!has_last) {
+			n = rb_first(&proc->nodes);
+			if (n)
+				node = rb_entry(n, struct binder_node, rb_node);
+		} else {
+			n = proc->nodes.rb_node;
+			while (n) {
+				struct binder_node *cur =
+					rb_entry(n, struct binder_node, rb_node);
+
+				if (cur->ptr > last_ptr) {
+					node = cur;
+					n = n->rb_left;
+				} else {
+					n = n->rb_right;
+				}
+			}
+		}
+		if (!node)
+			break;
+
+		last_ptr = node->ptr;
+		has_last = true;
+		binder_inc_node_tmpref_ilocked(node);
+		binder_inner_proc_unlock(proc);
+
+		binder_node_lock(node);
+		binder_inner_proc_lock(proc);
+		if (node->proc != proc || proc->is_dead) {
+			binder_inner_proc_unlock(proc);
+			binder_node_unlock(node);
+			binder_put_node(node);
+			binder_inner_proc_lock(proc);
+			continue;
+		}
+		is_frozen = proc->is_frozen;
+		binder_inner_proc_unlock(proc);
+
+		hlist_for_each_entry(ref, &node->refs, node_entry) {
+			struct binder_ref_freeze *freeze = ref->freeze;
+			struct binder_work *w;
+
+			if (!freeze)
+				continue;
+
+			binder_inner_proc_lock(ref->proc);
+			w = &freeze->work;
+			if (list_empty(&w->entry)) {
+				if (freeze->is_frozen != is_frozen) {
+					freeze->is_frozen = is_frozen;
+					w->type = BINDER_WORK_FROZEN_BINDER;
+					binder_enqueue_work_ilocked(
+						w, &ref->proc->todo);
+					binder_wakeup_proc_ilocked(ref->proc);
+				}
+			} else if (freeze->sent) {
+				if (freeze->is_frozen != is_frozen ||
+				    freeze->resend) {
+					freeze->is_frozen = is_frozen;
+					freeze->resend = true;
+				}
+			} else {
+				freeze->is_frozen = is_frozen;
+			}
+			binder_inner_proc_unlock(ref->proc);
+		}
+
+		binder_node_unlock(node);
+		binder_put_node(node);
+		binder_inner_proc_lock(proc);
+	}
+	binder_inner_proc_unlock(proc);
+}
+
 static int binder_ioctl_freeze(struct binder_freeze_info *info,
 			       struct binder_proc *target_proc)
 {
 	int ret = 0;
 
 	if (!info->enable) {
+		bool was_frozen;
+
 		binder_inner_proc_lock(target_proc);
+		was_frozen = target_proc->is_frozen;
 		target_proc->sync_recv = false;
 		target_proc->async_recv = false;
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
+		if (was_frozen)
+			binder_add_freeze_work(target_proc);
 		return 0;
 	}
 
@@ -5206,6 +5555,8 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 		target_proc->is_frozen = false;
 		binder_inner_proc_unlock(target_proc);
 	}
+
+	binder_add_freeze_work(target_proc);
 
 	return ret;
 }
@@ -5588,6 +5939,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	binder_stats_created(BINDER_STAT_PROC);
 	proc->pid = current->group_leader->pid;
 	INIT_LIST_HEAD(&proc->delivered_death);
+	INIT_LIST_HEAD(&proc->delivered_freeze);
 	INIT_LIST_HEAD(&proc->waiting_threads);
 	filp->private_data = proc;
 
@@ -5836,6 +6188,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 
 	binder_release_work(proc, &proc->todo);
 	binder_release_work(proc, &proc->delivered_death);
+	binder_release_work(proc, &proc->delivered_freeze);
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
 		     "%s: %d threads %d, nodes %d (ref %d), refs %d, active transactions %d\n",
@@ -5980,6 +6333,12 @@ static void print_binder_work_ilocked(struct seq_file *m,
 		break;
 	case BINDER_WORK_CLEAR_DEATH_NOTIFICATION:
 		seq_printf(m, "%shas cleared death notification\n", prefix);
+		break;
+	case BINDER_WORK_FROZEN_BINDER:
+		seq_printf(m, "%shas frozen binder\n", prefix);
+		break;
+	case BINDER_WORK_CLEAR_FREEZE_NOTIFICATION:
+		seq_printf(m, "%shas cleared freeze notification\n", prefix);
 		break;
 	default:
 		seq_printf(m, "%sunknown work: type %d\n", prefix, w->type);
@@ -6130,6 +6489,10 @@ static void print_binder_proc(struct seq_file *m,
 		seq_puts(m, "  has delivered dead binder\n");
 		break;
 	}
+	list_for_each_entry(w, &proc->delivered_freeze, entry) {
+		seq_puts(m, "  has delivered frozen binder\n");
+		break;
+	}
 	binder_inner_proc_unlock(proc);
 	if (!print_all && m->count == header_pos)
 		m->count = start_pos;
@@ -6156,6 +6519,9 @@ static const char * const binder_return_strings[] = {
 	"BR_FAILED_REPLY",
 	"BR_FROZEN_REPLY",
 	"BR_ONEWAY_SPAM_SUSPECT",
+	"BR_TRANSACTION_PENDING_FROZEN",
+	"BR_FROZEN_BINDER",
+	"BR_CLEAR_FREEZE_NOTIFICATION_DONE",
 };
 
 static const char * const binder_command_strings[] = {
@@ -6178,6 +6544,9 @@ static const char * const binder_command_strings[] = {
 	"BC_DEAD_BINDER_DONE",
 	"BC_TRANSACTION_SG",
 	"BC_REPLY_SG",
+	"BC_REQUEST_FREEZE_NOTIFICATION",
+	"BC_CLEAR_FREEZE_NOTIFICATION",
+	"BC_FREEZE_NOTIFICATION_DONE",
 };
 
 static const char * const binder_objstat_strings[] = {
@@ -6186,6 +6555,7 @@ static const char * const binder_objstat_strings[] = {
 	"node",
 	"ref",
 	"death",
+	"freeze",
 	"transaction",
 	"transaction_complete"
 };

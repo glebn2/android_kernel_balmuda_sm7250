@@ -279,20 +279,27 @@ static ssize_t drop_flag_set(struct device *dev,struct device_attribute *attr,co
 static DEVICE_ATTR(drop_flag,S_IRUSR | S_IWUSR, drop_flag_get,drop_flag_set);
 
 
+static ssize_t power_onoff_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct egistec_data *egistec = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			 READ_ONCE(egistec->power_enable) ? "on" : "off");
+}
+
 static ssize_t power_onoff(struct device *dev,struct device_attribute *attr,const char *buf,size_t count)
 {
-
 	struct egistec_data *egistec = dev_get_drvdata(dev);
-	pr_info("EGISTEC %s: power off \n", __func__);
 
-	if (!strncmp(buf, "on", strlen("on")))
+	if (!strncmp(buf, "on", 2) || buf[0] == '1')
 		egis_power_onoff(egistec, 1);
-	else if (!strncmp(buf, "off", strlen("off")))
+	else if (!strncmp(buf, "off", 3) || buf[0] == '0')
 		egis_power_onoff(egistec, 0);
 
 	return strnlen(buf, count);
 }
-static DEVICE_ATTR(power_onoff,S_IWUSR, NULL,power_onoff);
+static DEVICE_ATTR(power_onoff, 0664, power_onoff_show, power_onoff);
 
 static struct attribute *finger_attributes[] = {
 	&dev_attr_drop_flag.attr,
@@ -479,10 +486,16 @@ int Interrupt_Init(struct egistec_data *egistec, int int_mode, int detect_period
 	DEBUG_PRINT("[EGISTEC Interrupt_Init] flag current: %d disable: %d enable: %d\n",
 	fps_ints.drdy_irq_flag, DRDY_IRQ_DISABLE, DRDY_IRQ_ENABLE);
 
+	if (!egistec->power_enable)
+		egis_power_onoff(egistec, 1);
+
 	if (fps_ints.drdy_irq_flag == DRDY_IRQ_DISABLE) {
 		fps_ints.drdy_irq_flag = DRDY_IRQ_ENABLE;
 		DEBUG_PRINT("EGISTEC   %s mode = %d enable irq \n", __func__, int_mode);
-		enable_irq_wake(egistec->gpio_irq);
+		if (!egistec->irq_wake_enabled) {
+			enable_irq_wake(egistec->gpio_irq);
+			egistec->irq_wake_enabled = true;
+		}
 		enable_irq(egistec->gpio_irq);
 	}
 
@@ -503,18 +516,29 @@ done:
 
 int Interrupt_Free(struct egistec_data *egistec)
 {
-    unsigned long irqflags;
-    spin_lock_irqsave(&egistec->irq_lock, irqflags);
+	unsigned long irqflags;
+	bool had_irq = false;
+
+	spin_lock_irqsave(&egistec->irq_lock, irqflags);
 	DEBUG_PRINT("EGISTEC %s\n", __func__);
 	fps_ints.finger_on = 0;
+	egistec->irq_suspended_by_pwroff = false;
 
 	if (fps_ints.drdy_irq_flag == DRDY_IRQ_ENABLE) {
 		DEBUG_PRINT("EGISTEC %s (DISABLE IRQ)\n", __func__);
 		disable_irq_nosync(egistec->gpio_irq);
-		del_timer_sync(&fps_ints.timer);
 		fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
+		had_irq = true;
 	}
-    spin_unlock_irqrestore(&egistec->irq_lock, irqflags);
+	spin_unlock_irqrestore(&egistec->irq_lock, irqflags);
+
+	if (had_irq) {
+		del_timer_sync(&fps_ints.timer);
+		if (egistec->irq_wake_enabled) {
+			disable_irq_wake(egistec->gpio_irq);
+			egistec->irq_wake_enabled = false;
+		}
+	}
 	return 0;
 }
 
@@ -567,6 +591,9 @@ void egistec_reset(struct egistec_data *egistec)
 {
 	int i = 0;
 	bool match = false;
+
+	if (!egistec->power_enable)
+		egis_power_onoff(egistec, 1);
 	for (i = 0; i < 2; i++) {
 		if( strcmp(EGIS_MODEL_NAME, reset_config[i].name) == 0) {
 			pr_info("[FINGERPRINT] apply reset_config[%d].name = %s\n", i, reset_config[i].name);
@@ -806,18 +833,26 @@ ssize_t egistec_write(struct file *filp, const char __user *buf, size_t count, l
 int egis_power_onoff(struct egistec_data *egis, int power_onoff)
 {
 	int drop_irq_value, j;
+	unsigned long irqflags;
+	bool suspended_irq = false;
+
 	DEBUG_PRINT("[FINGERPRINT] %s   power_onoff = %d \n", __func__, power_onoff);
-	
-	if (egis->drop_det_available == 1) egis->drop_det_en = 0;
+	mutex_lock(&egis->power_lock);
+
+	if (egis->drop_det_available == 1)
+		egis->drop_det_en = 0;
 	if (power_onoff) {
 		if (egis->drop_detected) {
 			DEBUG_PRINT("[FINGERPRINT] %s drop_detected skip power on \n", __func__);
+			mutex_unlock(&egis->power_lock);
 			return 0;
 		}
 
 		if (egis->power_enable) {
-			if (egis->drop_det_available == 1) egis->drop_det_en = 1;
+			if (egis->drop_det_available == 1)
+				egis->drop_det_en = 1;
 			DEBUG_PRINT("[FINGERPRINT] %s already power on \n", __func__);
+			mutex_unlock(&egis->power_lock);
 			return 0;
 		}
 		if (egis->pwr_by_gpio)
@@ -834,6 +869,7 @@ int egis_power_onoff(struct egistec_data *egis, int power_onoff)
 			drop_irq_value = gpio_get_value(egis->drop_irq_gpio);
 			if (drop_irq_value == 1) {
 				pr_err(" %s DROP IRQ Low ng\n", __func__);
+				mutex_unlock(&egis->power_lock);
 				return 1;
 			}
 			for (j = 0; j * DROP_IRQ_HIGH_SLEEP_MS < DROP_IRQ_TIMEOUT_MS; j++) {
@@ -841,13 +877,14 @@ int egis_power_onoff(struct egistec_data *egis, int power_onoff)
 				DEBUG_PRINT(" %s DROP IRQ after power on %d \n", __func__, drop_irq_value);
 
 				if (drop_irq_value == 1) {
-					printk(" %s DROP IRQ ok [%d] \n", __func__, j);
+					pr_debug(" %s DROP IRQ ok [%d] \n", __func__, j);
 					break;
 				}
 				msleep(DROP_IRQ_HIGH_SLEEP_MS);
 			}
 			if (drop_irq_value == 0) {
 				pr_err(" %s DROP IRQ High ng \n", __func__);
+				mutex_unlock(&egis->power_lock);
 				return 1;
 			}
 			egis->drop_det_en = 1;
@@ -855,11 +892,52 @@ int egis_power_onoff(struct egistec_data *egis, int power_onoff)
 			msleep(ET5XX_Tpwr_on_delay);
 		}
 		/* --- add for Kyocera power drop detect --- */
+
+		if (egis->egistec_platformInit_done && egis->pinctrl && egis->reset_high) {
+			pinctrl_select_state(egis->pinctrl, egis->reset_high);
+			msleep(ET5XX_Rst_on_delay);
+		}
+		if (egis->irq_suspended_by_pwroff && egis->request_irq_done) {
+			egis->irq_suspended_by_pwroff = false;
+			spin_lock_irqsave(&egis->irq_lock, irqflags);
+			if (fps_ints.drdy_irq_flag == DRDY_IRQ_DISABLE) {
+				fps_ints.drdy_irq_flag = DRDY_IRQ_ENABLE;
+				suspended_irq = true;
+			}
+			spin_unlock_irqrestore(&egis->irq_lock, irqflags);
+			if (suspended_irq) {
+				if (!egis->irq_wake_enabled) {
+					enable_irq_wake(egis->gpio_irq);
+					egis->irq_wake_enabled = true;
+				}
+				enable_irq(egis->gpio_irq);
+			}
+		}
 	} else {
 		if (!egis->power_enable) {
 			DEBUG_PRINT("[FINGERPRINT] %s already power off \n", __func__);
+			mutex_unlock(&egis->power_lock);
 			return 0;
 		}
+		if (egis->request_irq_done) {
+			spin_lock_irqsave(&egis->irq_lock, irqflags);
+			if (fps_ints.drdy_irq_flag == DRDY_IRQ_ENABLE) {
+				disable_irq_nosync(egis->gpio_irq);
+				fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
+				egis->irq_suspended_by_pwroff = true;
+				suspended_irq = true;
+			}
+			spin_unlock_irqrestore(&egis->irq_lock, irqflags);
+			if (suspended_irq) {
+				del_timer_sync(&fps_ints.timer);
+				if (egis->irq_wake_enabled) {
+					disable_irq_wake(egis->gpio_irq);
+					egis->irq_wake_enabled = false;
+				}
+			}
+		}
+		if (egis->egistec_platformInit_done && egis->pinctrl && egis->reset_low)
+			pinctrl_select_state(egis->pinctrl, egis->reset_low);
 		if (egis->pwr_by_gpio)
 			pinctrl_select_state(egis->pinctrl, egis->vcc_low);
 		else
@@ -878,6 +956,7 @@ int egis_power_onoff(struct egistec_data *egis, int power_onoff)
 	if (egis->ext_vdd_source)
 		DEBUG_PRINT("[FINGERPRINT] %s   regulator vdd enable = %d  \n", __func__, regulator_is_enabled(egis->vdd));
 
+	mutex_unlock(&egis->power_lock);
 	return 0;
 
 }
@@ -933,7 +1012,7 @@ long egistec_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	struct ioctl_cmd data;
 	int i, status = 0;
 	memset(&data, 0, sizeof(data));
-	printk(" %s  cmd = 0x%X \n", __func__, cmd);
+	pr_debug(" %s  cmd = 0x%X \n", __func__, cmd);
 	egistec = filp->private_data;
 
 	if (!egistec->egistec_platformInit_done)
@@ -1147,6 +1226,11 @@ int egistec_platformFree(struct egistec_data *egistec)
 				disable_irq_nosync(egistec->gpio_irq);
 				fps_ints.drdy_irq_flag = DRDY_IRQ_DISABLE;
 			}
+			if (egistec->irq_wake_enabled) {
+				disable_irq_wake(egistec->gpio_irq);
+				egistec->irq_wake_enabled = false;
+			}
+			egistec->irq_suspended_by_pwroff = false;
 			free_irq(egistec->gpio_irq, egistec);
 			egistec->request_irq_done = 0;
 		}
@@ -1734,6 +1818,7 @@ int egistec_probe(struct platform_device *pdev)
 	device_init_wakeup(&egistec->dd->dev, 1);
 	mutex_init(&device_list_lock);
 	mutex_init(&egistec->buf_lock);
+	mutex_init(&egistec->power_lock);
 
 /*
 	uinput_egis_init(egistec);

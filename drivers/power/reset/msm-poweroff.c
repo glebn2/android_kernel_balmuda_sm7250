@@ -571,6 +571,8 @@ void set_auth_error_mode(void)
 static void msm_restart_prepare(const char *cmd)
 {
 	bool need_warm_reset = false;
+	enum pon_power_off_type pon_type;
+	int pon_rc;
 #ifdef CONFIG_EX_RAMDUMP
 	bool android_system_crash = false;
 	bool dm_verity = false;
@@ -584,8 +586,10 @@ static void msm_restart_prepare(const char *cmd)
 			(in_panic || restart_mode == RESTART_DLOAD));
 #ifdef CONFIG_EX_RAMDUMP
 	if(in_panic == 0) {
-		android_system_crash = (strcmp(cmd, "android_system_crash") == 0);
-		dm_verity = (strcmp(cmd, "dm-verity device corrupted") == 0);
+		android_system_crash = (cmd != NULL) &&
+			(strcmp(cmd, "android_system_crash") == 0);
+		dm_verity = (cmd != NULL) &&
+			(strcmp(cmd, "dm-verity device corrupted") == 0);
 		if( cmd == NULL && !(auth_err_reboot)) {
 			set_reset_flag(0x00000000);
 		}
@@ -612,23 +616,27 @@ static void msm_restart_prepare(const char *cmd)
 
 	/* Hard reset the PMIC unless memory contents must be maintained. */
 #if defined(CONFIG_ANDROID_KCJLOG)
-	if (force_warm_reboot || need_warm_reset) {
-		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
-	}
-	else {
-		if(in_panic == 1 || auth_err_reboot) {
-			qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
-		}
-		else {
-			qpnp_pon_system_pwr_off(PON_POWER_OFF_HARD_RESET);
-		}
-	}
+	if (force_warm_reboot || need_warm_reset || in_panic == 1 ||
+	    auth_err_reboot)
+		pon_type = PON_POWER_OFF_WARM_RESET;
+	else
+		pon_type = PON_POWER_OFF_HARD_RESET;
 #else
 	if (force_warm_reboot || need_warm_reset)
-		qpnp_pon_system_pwr_off(PON_POWER_OFF_WARM_RESET);
+		pon_type = PON_POWER_OFF_WARM_RESET;
 	else
-		qpnp_pon_system_pwr_off(PON_POWER_OFF_HARD_RESET);
+		pon_type = PON_POWER_OFF_HARD_RESET;
 #endif
+	pon_rc = qpnp_pon_system_pwr_off(pon_type);
+	if (pon_rc) {
+		pr_err("msm-poweroff: qpnp_pon_system_pwr_off(%d) failed (%d), retrying\n",
+		       pon_type, pon_rc);
+		mdelay(1);
+		pon_rc = qpnp_pon_system_pwr_off(pon_type);
+		if (pon_rc)
+			pr_emerg("msm-poweroff: PON config retry failed (%d) for type %d\n",
+				 pon_rc, pon_type);
+	}
 
 	if (cmd != NULL) {
 		if (!strncmp(cmd, "bootloader", 10)) {

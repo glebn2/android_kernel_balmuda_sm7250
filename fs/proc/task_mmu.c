@@ -1785,8 +1785,16 @@ cont:
 				page_is_file_cache(page));
 		isolated++;
 		rp->nr_scanned++;
-		if ((isolated >= SWAP_CLUSTER_MAX) || !rp->nr_to_reclaim)
+		/* Do not overshoot small per-task targets with a full cluster.
+		 * Advance past the last isolated PTE even if reclaim fails.
+		 * The unlock below expects pte one past the last entry.
+		 */
+		if (isolated >= SWAP_CLUSTER_MAX ||
+		    isolated >= rp->nr_to_reclaim) {
+			pte++;
+			addr += PAGE_SIZE;
 			break;
+		}
 	}
 	pte_unmap_unlock(pte - 1, ptl);
 	reclaimed = reclaim_pages_from_list(&page_list, vma);

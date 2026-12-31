@@ -29,6 +29,16 @@
 /* Include the master list of GPU cores that are supported */
 #include "adreno-gpulist.h"
 
+/*
+ * SM7250 Adreno 620 silicon performance/efficiency tier (lito-v2 DTB):
+ *   0 = stock SM7250-AA bin 115 (540 / 400 / 275 MHz)
+ *   1 = SM7250-AA + 500 MHz SVS_L1 efficiency step (540 / 500 / 400 / 275 MHz) [default]
+ *   2 = SM7250-AB 765G bin 132 NOM table (625 / 500 / 400 / 275 MHz; requires bin >= 132 GMU eFuse)
+ *   3 = SM7250-AC 670 MHz NOM_L1 + 765G table (requires bin >= 140 GMU eFuse)
+ */
+static unsigned int a620_tier = 1;
+module_param_named(a620_tier, a620_tier, uint, 0444);
+
 static void adreno_input_work(struct work_struct *work);
 static unsigned int counter_delta(struct kgsl_device *device,
 	unsigned int reg, unsigned int *counter);
@@ -1150,6 +1160,38 @@ static int adreno_of_get_pwrlevels(struct adreno_device *adreno_dev,
 
 			adreno_of_get_initial_pwrlevel(adreno_dev, child);
 
+			if (adreno_is_a620(adreno_dev)) {
+				struct kgsl_device *dev_k = KGSL_DEVICE(adreno_dev);
+				struct kgsl_pwrctrl *pwr = &dev_k->pwrctrl;
+
+				if (a620_tier == 1 && adreno_dev->speed_bin == 115 &&
+				    pwr->num_pwrlevels == 4 &&
+				    pwr->num_pwrlevels + 1 <= KGSL_MAX_PWRLEVELS) {
+					memmove(&pwr->pwrlevels[2], &pwr->pwrlevels[1],
+						3 * sizeof(pwr->pwrlevels[0]));
+					pwr->pwrlevels[1].gpu_freq = 500000000;
+					pwr->pwrlevels[1].bus_freq = 8;
+					pwr->pwrlevels[1].bus_min = 7;
+					pwr->pwrlevels[1].bus_max = 10;
+					pwr->pwrlevels[1].acd_level = 0xA02D5FFD;
+					pwr->num_pwrlevels += 1;
+					pwr->active_pwrlevel += 1;
+					pwr->default_pwrlevel += 1;
+				} else if (a620_tier >= 3 && adreno_dev->speed_bin == 132 &&
+					   pwr->num_pwrlevels + 1 <= KGSL_MAX_PWRLEVELS) {
+					memmove(&pwr->pwrlevels[1], &pwr->pwrlevels[0],
+						pwr->num_pwrlevels * sizeof(pwr->pwrlevels[0]));
+					pwr->pwrlevels[0].gpu_freq = 670000000;
+					pwr->pwrlevels[0].bus_freq = 10;
+					pwr->pwrlevels[0].bus_min = 9;
+					pwr->pwrlevels[0].bus_max = 12;
+					pwr->pwrlevels[0].acd_level = 0xA02C5FFD;
+					pwr->num_pwrlevels += 1;
+					pwr->active_pwrlevel += 1;
+					pwr->default_pwrlevel += 1;
+				}
+			}
+
 			adreno_of_get_bimc_iface_clk(adreno_dev, child);
 
 			/*
@@ -1242,6 +1284,10 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 
 	/* Get context aware DCVS properties */
 	adreno_of_get_ca_aware_properties(adreno_dev, node);
+	if (adreno_is_a620(adreno_dev) && device->pwrscale.ctxt_aware_enable &&
+	    ((a620_tier == 1 && adreno_dev->speed_bin == 115) ||
+	     (a620_tier >= 3 && adreno_dev->speed_bin == 132)))
+		device->pwrscale.ctxt_aware_target_pwrlevel += 1;
 
 	l3_pwrlevel_probe(device, node);
 
@@ -1261,7 +1307,9 @@ static int adreno_of_get_power(struct adreno_device *adreno_dev,
 		device->pwrctrl.pm_qos_wakeup_latency = 101;
 
 	if (of_property_read_u32(node, "qcom,idle-timeout", &timeout))
-		timeout = 80;
+		timeout = 58;
+	else if (adreno_is_a620(adreno_dev) && timeout == 80)
+		timeout = 58;
 
 	device->pwrctrl.interval_timeout = msecs_to_jiffies(timeout);
 
@@ -1488,6 +1536,16 @@ static int adreno_probe(struct platform_device *pdev)
 	/* Get the chip ID from the DT and set up target specific parameters */
 	if (adreno_identify_gpu(adreno_dev))
 		return -ENODEV;
+
+	if (adreno_is_a620(adreno_dev) && adreno_dev->speed_bin == 115) {
+		if (a620_tier >= 2) {
+			pr_info("kgsl-3d0: unlocking Adreno 620 speed_bin 115 -> 132 (tier=%u)\n",
+				a620_tier);
+			adreno_dev->speed_bin = 132;
+		} else if (a620_tier == 1) {
+			pr_info("kgsl-3d0: enabling Adreno 620 500 MHz SVS_L1 step on bin 115 (tier=1)\n");
+		}
+	}
 
 	status = adreno_of_get_power(adreno_dev, pdev);
 	if (status) {

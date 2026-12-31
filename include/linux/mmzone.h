@@ -249,10 +249,12 @@ struct zone_reclaim_stat {
 struct lruvec {
 	struct list_head		lists[NR_LRU_LISTS];
 	struct zone_reclaim_stat	reclaim_stat;
-	/* Evictions & activations on the inactive file list */
+	/* Evictions & activations on the inactive lists */
 	atomic_long_t			inactive_age;
-	/* Refaults at the time of last reclaim cycle */
-	unsigned long			refaults;
+	/* Refault activations since boot (0 = anon, 1 = file) */
+	atomic_long_t			refault_activations[2];
+	/* Refaults at the time of last reclaim cycle (0 = anon, 1 = file) */
+	unsigned long			refaults[2];
 #ifdef CONFIG_MEMCG
 	struct pglist_data *pgdat;
 #endif

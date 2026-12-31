@@ -2100,7 +2100,7 @@ enum hrtimer_restart micon_poll(struct hrtimer *micon_timer)
     int delay_ms = get_fastest_polling_period();
     SENSOR_D_LOG("start");
     kthread_queue_work(&micon_poll_wq, &micon_work);
-    hrtimer_forward(micon_timer, hrtimer_get_expires(micon_timer), ms_to_ktime(delay_ms));
+    hrtimer_forward(micon_timer, hrtimer_cb_get_time(micon_timer), ms_to_ktime(delay_ms));
     SENSOR_D_LOG("end");
     return HRTIMER_RESTART;
 }
@@ -2133,7 +2133,6 @@ static void sns_micon_init(void)
     kthread_init_worker(&micon_poll_wq);
     task = kthread_run(kthread_worker_fn, &micon_poll_wq, "micon_poll");
     if (IS_ERR(task)) {
-        kthread_stop(task);
         task = NULL;
         SENSOR_D_LOG("micon_poll kthread cannot run!");
         return;

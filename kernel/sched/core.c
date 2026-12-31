@@ -7893,6 +7893,18 @@ static void cpu_cgroup_attach(struct cgroup_taskset *tset)
 {
 	struct task_struct *task;
 	struct cgroup_subsys_state *css;
+#if defined(CONFIG_SCHED_WALT) && defined(CONFIG_UCLAMP_TASK_GROUP) && \
+	!defined(CONFIG_SCHED_TUNE)
+	struct task_group *tg;
+	bool colocate;
+
+	cgroup_taskset_first(tset, &css);
+	tg = css_tg(css);
+	colocate = !!tg->latency_sensitive;
+
+	cgroup_taskset_for_each(task, css, tset)
+		sync_cgroup_colocation(task, colocate);
+#endif
 
 	cgroup_taskset_for_each(task, css, tset)
 		sched_move_task(task);

@@ -516,7 +516,7 @@ enum hrtimer_restart gpio_keys_hrtimer_func(struct hrtimer *timer)
 	if (state < 0) {
 		dev_err(input->dev.parent,
 			"failed to get gpio state: %d\n", state);
-		hrtimer_forward(timer, hrtimer_get_expires(timer), ms_to_ktime(bdata->software_debounce));
+		hrtimer_forward(timer, hrtimer_cb_get_time(timer), ms_to_ktime(bdata->software_debounce));
 		return HRTIMER_RESTART;
 	}
 
@@ -527,7 +527,7 @@ enum hrtimer_restart gpio_keys_hrtimer_func(struct hrtimer *timer)
 		if (bdata->on_cnt) {
 			KEY_LOG_PRINT("gpio_keys on_cnt-- \n");
 			bdata->on_cnt--;
-			hrtimer_forward(timer, hrtimer_get_expires(timer), ms_to_ktime(bdata->software_debounce));
+			hrtimer_forward(timer, hrtimer_cb_get_time(timer), ms_to_ktime(bdata->software_debounce));
 			return HRTIMER_RESTART;
 		}
 		else {
@@ -551,7 +551,7 @@ enum hrtimer_restart gpio_keys_hrtimer_func(struct hrtimer *timer)
 		if (bdata->off_cnt){
 			KEY_LOG_PRINT("gpio_keys off_cnt-- \n");
 			bdata->off_cnt--;
-			hrtimer_forward(timer, hrtimer_get_expires(timer), ms_to_ktime(bdata->software_debounce));
+			hrtimer_forward(timer, hrtimer_cb_get_time(timer), ms_to_ktime(bdata->software_debounce));
 			return HRTIMER_RESTART;
 		}
 		else{

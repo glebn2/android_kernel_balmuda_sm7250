@@ -133,6 +133,7 @@ resume:
 		x = dst->xfrm;
 	} while (x && !(x->outer_mode->flags & XFRM_MODE_FLAG_TUNNEL));
 
+	skb->tstamp = 0;
 	return 0;
 
 error:

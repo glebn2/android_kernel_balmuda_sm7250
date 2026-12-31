@@ -683,6 +683,7 @@ static void swap_range_free(struct swap_info_struct *si, unsigned long offset,
 			si->bdev->bd_disk->fops->swap_slot_free_notify;
 	else
 		swap_slot_free_notify = NULL;
+	clear_shadow_from_swap_cache(si->type, offset, end);
 	while (offset <= end) {
 		frontswap_invalidate_page(si->type, offset);
 		if (swap_slot_free_notify)

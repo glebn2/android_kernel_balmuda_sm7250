@@ -271,6 +271,42 @@ alternative_endif
 
 		_asm_extable	8888b,\l;
 	.endm
+
+	.macro uao_ldp_off l, reg1, reg2, addr, off
+		alternative_if_not ARM64_HAS_UAO
+8888:			ldp	\reg1, \reg2, [\addr, #\off];
+8889:			nop;
+		alternative_else
+			ldtr	\reg1, [\addr, #\off];
+			ldtr	\reg2, [\addr, #(\off) + 8];
+		alternative_endif
+
+		_asm_extable	8888b,\l;
+		_asm_extable	8889b,\l;
+	.endm
+
+	.macro uao_stp_off l, reg1, reg2, addr, off
+		alternative_if_not ARM64_HAS_UAO
+8888:			stp	\reg1, \reg2, [\addr, #\off];
+8889:			nop;
+		alternative_else
+			sttr	\reg1, [\addr, #\off];
+			sttr	\reg2, [\addr, #(\off) + 8];
+		alternative_endif
+
+		_asm_extable	8888b,\l;
+		_asm_extable	8889b,\l;
+	.endm
+
+	.macro uao_user_off l, inst, alt_inst, reg, addr, off
+		alternative_if_not ARM64_HAS_UAO
+8888:			\inst	\reg, [\addr, #\off];
+		alternative_else
+			\alt_inst	\reg, [\addr, #\off];
+		alternative_endif
+
+		_asm_extable	8888b,\l;
+	.endm
 #else
 	.macro uao_ldp l, reg1, reg2, addr, post_inc
 		USER(\l, ldp \reg1, \reg2, [\addr], \post_inc)
@@ -280,6 +316,15 @@ alternative_endif
 	.endm
 	.macro uao_user_alternative l, inst, alt_inst, reg, addr, post_inc
 		USER(\l, \inst \reg, [\addr], \post_inc)
+	.endm
+	.macro uao_ldp_off l, reg1, reg2, addr, off
+		USER(\l, ldp \reg1, \reg2, [\addr, #\off])
+	.endm
+	.macro uao_stp_off l, reg1, reg2, addr, off
+		USER(\l, stp \reg1, \reg2, [\addr, #\off])
+	.endm
+	.macro uao_user_off l, inst, alt_inst, reg, addr, off
+		USER(\l, \inst \reg, [\addr, #\off])
 	.endm
 #endif
 
